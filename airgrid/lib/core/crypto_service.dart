@@ -182,11 +182,50 @@ class CryptoService {
     final localKp = _localKeyPair;
     final theirKey = _keyCache[nodeId];
     if (localKp == null || theirKey == null) return null;
-    return _sharedSecretCache.putIfAbsent(
+    final future = _sharedSecretCache.putIfAbsent(
       nodeId,
-      () =>
-          _x25519.sharedSecretKey(keyPair: localKp, remotePublicKey: theirKey),
+      () => _deriveSharedSecret(localKp, theirKey),
     );
+    try {
+      return await future;
+    } catch (_) {
+      // Do not cache a failure: a rejected peer key must not poison the entry
+      // for a later, valid key announced for the same node id.
+      if (identical(_sharedSecretCache[nodeId], future)) {
+        // The removed future already completed; its error was handled above.
+        // ignore: unawaited_futures
+        _sharedSecretCache.remove(nodeId);
+      }
+      AirGridLogger.log(
+        LogCategory.crypto,
+        'Rejected peer key: could not derive a usable shared secret',
+      );
+      return null;
+    }
+  }
+
+  /// X25519 agreement that refuses a degenerate result.
+  ///
+  /// A small-order peer public key (for example all zeroes) makes the shared
+  /// secret all zeroes whatever our private key is, so anyone could derive the
+  /// ChaCha20 key. A legitimate peer never produces that, so it is rejected.
+  static Future<SecretKey> _deriveSharedSecret(
+    SimpleKeyPairData localKp,
+    SimplePublicKey remote,
+  ) async {
+    final secret = await _x25519.sharedSecretKey(
+      keyPair: localKp,
+      remotePublicKey: remote,
+    );
+    final bytes = await secret.extractBytes();
+    var acc = 0;
+    for (final b in bytes) {
+      acc |= b;
+    }
+    if (acc == 0) {
+      throw StateError('degenerate X25519 shared secret');
+    }
+    return secret;
   }
 
   // ── Encryption ───────────────────────────────────────────────────────────
@@ -288,10 +327,7 @@ class CryptoService {
         type: KeyPairType.x25519,
       );
 
-      final sharedSecret = await _x25519.sharedSecretKey(
-        keyPair: localKp,
-        remotePublicKey: senderPublicKey,
-      );
+      final sharedSecret = await _deriveSharedSecret(localKp, senderPublicKey);
 
       final combined = base64Decode(encryptedB64);
       // Minimum: 12-byte nonce + 0-byte ciphertext + 16-byte mac = 28 bytes.

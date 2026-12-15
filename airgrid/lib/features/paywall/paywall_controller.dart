@@ -96,7 +96,18 @@ class PaywallController extends Notifier<PaywallState> {
   Future<void> loadPrices() async {
     state = state.copyWith(isLoadingPrices: true, clearMessage: true);
 
-    final loaded = await _billing.loadOffers();
+    final List<SubscriptionOffer> loaded;
+    try {
+      loaded = await _billing.loadOffers();
+    } catch (_) {
+      // Never leave the spinner stuck: it hides the retry affordance.
+      state = state.copyWith(
+        isLoadingPrices: false,
+        message:
+            'Prices need a connection. You can still read what Plus includes.',
+      );
+      return;
+    }
     // loadOffers is contractually non-empty, but belt and braces: never let a
     // future implementation empty the paywall.
     final offers = loaded.isEmpty ? state.offers : loaded;
@@ -126,7 +137,17 @@ class PaywallController extends Notifier<PaywallState> {
       clearMessage: true,
     );
 
-    final result = await _billing.purchase(offer.basePlanId);
+    final PurchaseResult result;
+    try {
+      result = await _billing.purchase(offer.basePlanId);
+    } catch (_) {
+      // A throwing billing layer must not freeze the buy button.
+      state = state.copyWith(
+        clearPurchasing: true,
+        message: 'That did not go through. Nothing was charged.',
+      );
+      return false;
+    }
 
     switch (result.outcome) {
       case PurchaseOutcome.purchased:
@@ -174,8 +195,19 @@ class PaywallController extends Notifier<PaywallState> {
   /// Re-checks an existing subscription, for the "already subscribed" path.
   Future<bool> restore() async {
     state = state.copyWith(isLoadingPrices: true, clearMessage: true);
-    final fromPlay = await _billing.queryEntitlement();
-    final result = await _store.reconcile(fromPlay);
+    final Entitlement? fromPlay;
+    final Entitlement result;
+    try {
+      fromPlay = await _billing.queryEntitlement();
+      result = await _store.reconcile(fromPlay);
+    } catch (_) {
+      state = state.copyWith(
+        isLoadingPrices: false,
+        message:
+            'Could not reach Google Play. Your existing access is unchanged.',
+      );
+      return false;
+    }
     final restored = result.tier == EntitlementTier.plus;
 
     final String? message;

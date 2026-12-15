@@ -145,12 +145,44 @@ class KnownContact {
     isChatClosed: json['isChatClosed'] as bool? ?? false,
   );
 
+  /// Value equality over every field. Comparing [nodeId] alone made a rekeyed
+  /// or re-flagged contact compare equal to its previous self, so any
+  /// "unchanged, skip" check silently swallowed the update.
   @override
   bool operator ==(Object other) =>
-      other is KnownContact && other.nodeId == nodeId;
+      other is KnownContact &&
+      other.nodeId == nodeId &&
+      other.displayName == displayName &&
+      other.profileIconId == profileIconId &&
+      other.profileStatus == profileStatus &&
+      other.publicKeyBase64 == publicKeyBase64 &&
+      other.lastSeenAt == lastSeenAt &&
+      other.lastEndpointId == lastEndpointId &&
+      other.isBlocked == isBlocked &&
+      other.isTrusted == isTrusted &&
+      other.walkieAlwaysOn == walkieAlwaysOn &&
+      other.remoteWalkieAvailable == remoteWalkieAvailable &&
+      other.riderSupported == riderSupported &&
+      other.riderArmed == riderArmed &&
+      other.isChatClosed == isChatClosed;
 
   @override
-  int get hashCode => nodeId.hashCode;
+  int get hashCode => Object.hash(
+    nodeId,
+    displayName,
+    profileIconId,
+    profileStatus,
+    publicKeyBase64,
+    lastSeenAt,
+    lastEndpointId,
+    isBlocked,
+    isTrusted,
+    walkieAlwaysOn,
+    remoteWalkieAvailable,
+    riderSupported,
+    riderArmed,
+    isChatClosed,
+  );
 
   @override
   String toString() =>

@@ -68,19 +68,44 @@ class _ProfileEditScreenState extends ConsumerState<ProfileEditScreen> {
       final shouldRestartMesh = oldName != nextName;
       final shouldReannounceProfile =
           oldIconId != _selectedIconId || oldStatus.trim() != nextStatus.trim();
+      var meshRestartFailed = false;
       if (shouldRestartMesh) {
         final controller = ref.read(chatControllerProvider.notifier);
         final meshWasStarted = ref.read(chatControllerProvider).meshStarted;
         if (meshWasStarted) {
-          await controller.stopMesh();
-          await controller.startMesh();
+          try {
+            await controller.stopMesh();
+            await controller.startMesh();
+          } catch (_) {
+            // The profile is already saved. Say that the mesh did not come
+            // back, instead of leaving it stopped without a word.
+            meshRestartFailed = true;
+          }
         }
       } else if (shouldReannounceProfile) {
         await ref.read(chatControllerProvider.notifier).announceLocalProfile();
       }
 
       if (!mounted) return;
+      if (meshRestartFailed) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'Profile saved, but the mesh did not restart. '
+              'Turn it back on from the home screen.',
+            ),
+          ),
+        );
+      }
       Navigator.of(context).pop();
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Could not save your profile. Please try again.'),
+          ),
+        );
+      }
     } finally {
       if (mounted) {
         setState(() => _saving = false);

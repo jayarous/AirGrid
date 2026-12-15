@@ -281,6 +281,12 @@ class NearbyConnectionsTransport implements TransportService {
 
   void _onEndpointLost(String? id) {
     AirGridLogger.log(LogCategory.discovery, 'Endpoint lost: $id');
+    // A pending entry for an endpoint that never became connected would
+    // otherwise block every later sighting of it with "already pending".
+    if (id != null && !_connectedEndpoints.contains(id)) {
+      _pendingNames.remove(id);
+      _pendingNodeIds.remove(id);
+    }
   }
 
   /// Called on both the advertiser side and the discoverer side.
@@ -322,6 +328,13 @@ class NearbyConnectionsTransport implements TransportService {
   }
 
   void _onConnectionResult(String id, Status status) {
+    if (!_isRunning) {
+      // Plugin callbacks can land after stop(). Do not resurrect a ghost
+      // endpoint or announce a peer to a mesh that has been shut down.
+      _pendingNames.remove(id);
+      _pendingNodeIds.remove(id);
+      return;
+    }
     if (status == Status.CONNECTED) {
       final name = _pendingNames.remove(id) ?? '';
       final nodeId = _pendingNodeIds.remove(id);
@@ -346,10 +359,16 @@ class NearbyConnectionsTransport implements TransportService {
     _pendingNames.remove(id);
     _pendingNodeIds.remove(id);
     AirGridLogger.log(LogCategory.connection, 'Disconnected: $id');
+    // Local bookkeeping above always runs; only the event is gated, so a
+    // stopped transport does not report peer changes to the mesh.
+    if (!_isRunning) return;
     _eventController.add(TransportPeerDisconnected(id));
   }
 
   void _onPayloadReceived(String endpointId, Payload payload) {
+    // Drop payloads that arrive after stop() rather than feeding stale bytes
+    // to the mesh service.
+    if (!_isRunning) return;
     if (payload.type == PayloadType.BYTES) {
       final bytes = payload.bytes;
       if (bytes != null) {

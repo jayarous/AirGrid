@@ -58,13 +58,14 @@ class LocalIdentityStore {
       ),
     );
     final store = LocalIdentityStore._(prefs, secureStorage);
-    await store._ensureKeypair();
+    final keys = await store._ensureKeypair();
 
-    // Cache keys for synchronous access
-    store._cachedPrivateKeyB64 = await store._readSecureKey(
-      _securePrivateKeyB64,
-    );
-    store._cachedPublicKeyB64 = await store._readSecureKey(_securePublicKeyB64);
+    // Cache keys for synchronous access. These are the values _ensureKeypair
+    // just loaded or generated, not a second read: a re-read can come back
+    // null after a secure-storage reset, which would leave the app unable to
+    // start. The getters are therefore non-null once create() completes.
+    store._cachedPrivateKeyB64 = keys.privateKey;
+    store._cachedPublicKeyB64 = keys.publicKey;
 
     return store;
   }
@@ -78,7 +79,12 @@ class LocalIdentityStore {
   ///
   /// **Migration:** If keys exist in SharedPreferences but not in secure
   /// storage, they are migrated without regeneration, then deleted from prefs.
-  Future<void> _ensureKeypair() async {
+  ///
+  /// Returns the keypair that is in effect, so callers never have to read it
+  /// back. If secure storage cannot be written (for example the plugin is
+  /// missing), the freshly generated keypair is still returned and the app runs
+  /// with it for this launch rather than failing to start.
+  Future<({String privateKey, String publicKey})> _ensureKeypair() async {
     // Check secure storage first
     final securePrivate = await _readSecureKey(_securePrivateKeyB64);
     final securePublic = await _readSecureKey(_securePublicKeyB64);
@@ -86,7 +92,7 @@ class LocalIdentityStore {
     if (_isValidKeypair(securePrivate, securePublic)) {
       // Already in secure storage - ensure legacy keys are cleaned up
       await _cleanupLegacyKeys();
-      return;
+      return (privateKey: securePrivate!, publicKey: securePublic!);
     }
     if (securePrivate != null || securePublic != null) {
       await _resetSecureKeypair();
@@ -96,17 +102,12 @@ class LocalIdentityStore {
     final legacyPrivate = _prefs.getString(_legacyPrivateKeyB64);
     final legacyPublic = _prefs.getString(_legacyPublicKeyB64);
 
-    if (legacyPrivate != null && legacyPublic != null) {
+    if (_isValidKeypair(legacyPrivate, legacyPublic)) {
       // Migrate from SharedPreferences to secure storage
-      await _secureStorage.write(
-        key: _securePrivateKeyB64,
-        value: legacyPrivate,
-      );
-      await _secureStorage.write(key: _securePublicKeyB64, value: legacyPublic);
-
-      // Clean up legacy keys
-      await _cleanupLegacyKeys();
-      return;
+      final migrated = await _tryWriteKeypair(legacyPrivate!, legacyPublic!);
+      // Only drop the legacy copy once secure storage really holds the keys.
+      if (migrated) await _cleanupLegacyKeys();
+      return (privateKey: legacyPrivate, publicKey: legacyPublic);
     }
 
     // No keypair found anywhere - generate new one
@@ -114,24 +115,41 @@ class LocalIdentityStore {
     final keyPair = await algorithm.newKeyPair();
     final privateKeyBytes = await keyPair.extractPrivateKeyBytes();
     final publicKey = await keyPair.extractPublicKey();
+    final privateB64 = base64Encode(privateKeyBytes);
+    final publicB64 = base64Encode(publicKey.bytes);
 
-    // Write to secure storage atomically
-    await _secureStorage.write(
-      key: _securePrivateKeyB64,
-      value: base64Encode(privateKeyBytes),
-    );
-    await _secureStorage.write(
-      key: _securePublicKeyB64,
-      value: base64Encode(publicKey.bytes),
-    );
+    await _tryWriteKeypair(privateB64, publicB64);
+    return (privateKey: privateB64, publicKey: publicB64);
+  }
+
+  /// Writes both halves to secure storage. Returns false when storage refuses.
+  Future<bool> _tryWriteKeypair(String privateB64, String publicB64) async {
+    try {
+      await _secureStorage.write(key: _securePrivateKeyB64, value: privateB64);
+      await _secureStorage.write(key: _securePublicKeyB64, value: publicB64);
+      return true;
+    } on PlatformException {
+      return false;
+    } on MissingPluginException {
+      return false;
+    }
   }
 
   Future<String?> _readSecureKey(String key) async {
     try {
       return await _secureStorage.read(key: key);
     } on PlatformException {
-      await _resetSecureKeypair();
-      return null;
+      // One failed read is not proof the keypair is corrupt (a keystore that
+      // is briefly busy fails the same way), and a reset here is permanent
+      // identity loss. Retry once, and only reset if the failure persists.
+      try {
+        return await _secureStorage.read(key: key);
+      } on PlatformException {
+        await _resetSecureKeypair();
+        return null;
+      } on MissingPluginException {
+        return null;
+      }
     } on MissingPluginException {
       return null;
     }

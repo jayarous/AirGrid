@@ -28,7 +28,15 @@ Future<bool> ensurePlus(
   ).push<bool>(MaterialPageRoute<bool>(builder: (_) => const PaywallScreen()));
   if (purchased != true) return false;
 
-  // Re-read rather than trusting the paywall's answer: the entitlement has been
-  // through the store, and the gate is the only authority on what it permits.
-  return gate(ref.read(featureGatesProvider));
+  // Re-evaluate rather than trusting the paywall's answer: the entitlement has
+  // been through the store, and the gate is the only authority on what it
+  // permits.
+  //
+  // Ask the store, not featureGatesProvider. The provider only learns of the
+  // purchase when the store's stream event is delivered, which is asynchronous,
+  // so reading it right after the paywall pops can still show the pre-purchase
+  // entitlement — and a user who just paid would be refused. The store updates
+  // its current value synchronously, before the paywall reports success.
+  final store = ref.read(entitlementStoreProvider);
+  return gate(FeatureGates(store.current, clock: store.nowUtc));
 }

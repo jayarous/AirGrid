@@ -15,10 +15,15 @@ class ReportsScreen extends ConsumerStatefulWidget {
 class _ReportsScreenState extends ConsumerState<ReportsScreen> {
   LocalReportStore? _store;
 
+  /// Held in state, not created inside build: a future built in build restarts
+  /// on every rebuild and flashes the spinner each time.
+  late Future<List<dynamic>> _reportsFuture;
+
   @override
   void initState() {
     super.initState();
     _store = ref.read(localReportStoreProvider);
+    _reportsFuture = _store!.listAll();
   }
 
   Future<void> _export() async {
@@ -52,7 +57,9 @@ class _ReportsScreenState extends ConsumerState<ReportsScreen> {
     if (confirmed != true) return;
     await _store!.clear();
     if (!mounted) return;
-    setState(() {});
+    setState(() {
+      _reportsFuture = _store!.listAll();
+    });
     ScaffoldMessenger.of(
       context,
     ).showSnackBar(const SnackBar(content: Text('Reports cleared')));
@@ -73,10 +80,23 @@ class _ReportsScreenState extends ConsumerState<ReportsScreen> {
         ],
       ),
       body: FutureBuilder<List<dynamic>>(
-        future: _store!.listAll(),
+        future: _reportsFuture,
         builder: (context, snapshot) {
           if (snapshot.connectionState == ConnectionState.waiting) {
             return const Center(child: CircularProgressIndicator());
+          }
+          if (snapshot.hasError) {
+            // Do not let a store failure read as "No reports yet".
+            return const Center(
+              child: Padding(
+                padding: EdgeInsets.all(32),
+                child: _ReportsEmptyCard(
+                  title: 'Could not load reports',
+                  message:
+                      'Your saved reports could not be read. They have not been deleted.',
+                ),
+              ),
+            );
           }
 
           final reports = snapshot.data ?? [];

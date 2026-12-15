@@ -29,12 +29,24 @@ class _AutomaticImageRetryState {
   bool inFlight;
   Timer? timer;
 
-  void cancel() {
+  /// Stops the pending timer only. An attempt that is already running keeps its
+  /// [inFlight] mark, so re-arming a timer cannot start a second, overlapping
+  /// attempt for the same message.
+  void cancelTimer() {
     timer?.cancel();
     timer = null;
+  }
+
+  void cancel() {
+    cancelTimer();
     inFlight = false;
   }
 }
+
+/// Upper bound on one retry attempt. Without it an attempt that never
+/// completes would hold [_AutomaticImageRetryState.inFlight] forever and wedge
+/// every later retry for that message.
+const Duration _retryAttemptTimeout = Duration(minutes: 5);
 
 class AutomaticImageRetryController {
   AutomaticImageRetryController({
@@ -165,7 +177,7 @@ class AutomaticImageRetryController {
     if (resetAttempts) {
       retryState.attempts = 0;
     }
-    retryState.cancel();
+    retryState.cancelTimer();
     retryState.timer = Timer(delay ?? _config().ackTimeout, () {
       if (_isDisposed()) return;
       unawaited(_handleTimeout(messageId));
@@ -202,7 +214,9 @@ class AutomaticImageRetryController {
       retryState.inFlight = true;
       retryState.attempts++;
 
-      final success = await _retryAttempt(message);
+      final success = await _retryAttempt(
+        message,
+      ).timeout(_retryAttemptTimeout);
 
       if (_isDisposed()) return;
 

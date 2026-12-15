@@ -161,11 +161,24 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen>
                 child: const Text('Cancel'),
               ),
               FilledButton(
-                onPressed: () {
+                onPressed: () async {
                   Navigator.pop(ctx);
-                  ref
-                      .read(chatControllerProvider.notifier)
-                      .setPrivacyMode(selected);
+                  try {
+                    await ref
+                        .read(chatControllerProvider.notifier)
+                        .setPrivacyMode(selected);
+                  } catch (_) {
+                    // The dialog is already closed, so a failed save would
+                    // otherwise be invisible and the user would believe the
+                    // mode had changed.
+                    if (!context.mounted) return;
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(
+                        content: Text('Could not save the visibility setting.'),
+                        behavior: SnackBarBehavior.floating,
+                      ),
+                    );
+                  }
                 },
                 child: const Text('Save'),
               ),
@@ -251,11 +264,15 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen>
   /// the same as no subscription" distinction all stay in one place.
   Future<void> _restorePurchases() async {
     setState(() => _restoringPurchases = true);
-    final restored = await ref
-        .read(paywallControllerProvider.notifier)
-        .restore();
+    var restored = false;
+    try {
+      restored = await ref.read(paywallControllerProvider.notifier).restore();
+    } catch (_) {
+      // Fall through: the spinner must clear whatever happened.
+    } finally {
+      if (mounted) setState(() => _restoringPurchases = false);
+    }
     if (!mounted) return;
-    setState(() => _restoringPurchases = false);
 
     // The controller's message separates "Play could not be reached" from "this
     // account owns nothing" — never flatten the two into one answer.

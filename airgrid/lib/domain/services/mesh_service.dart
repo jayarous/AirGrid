@@ -53,7 +53,12 @@ class _SpoolEntry {
   final AirGridPacket packet;
   final DateTime _spooledAt;
 
-  _SpoolEntry(this.packet, {DateTime Function()? clock})
+  /// The message id the UI tracks delivery status under, when this packet is a
+  /// user message. Null for control packets, which have no status to report.
+  /// Needed so an entry that expires undelivered can be reported as failed.
+  final String? statusMessageId;
+
+  _SpoolEntry(this.packet, {DateTime Function()? clock, this.statusMessageId})
     : _spooledAt = (clock ?? DateTime.now)();
 
   bool isExpired(Duration ttl, {DateTime Function()? clock}) =>
@@ -253,6 +258,14 @@ class AirGridMeshService {
 
   bool _isFlushingSpool = false;
 
+  /// Tail of the in-flight spool flush per recipient; see [_flushSpool].
+  final Map<String, Future<void>> _spoolFlushes = {};
+
+  /// Set once [dispose] begins. Deferred relay sends and in-flight packet
+  /// handlers check it so they do not touch closed controllers or a stopped
+  /// transport.
+  bool _disposed = false;
+
   AirGridMeshService(
     this._transport,
     this._identity,
@@ -305,6 +318,12 @@ class AirGridMeshService {
     );
 
     _spoolRetryTimer = Timer.periodic(const Duration(seconds: 4), (_) {
+      // Per-peer limiters are keyed by Nearby endpoint ids, which are new on
+      // every connection, so without a periodic prune they only ever grow.
+      _inboundLimiters.pruneIdle();
+      _riderInboundLimiters.pruneIdle();
+      _receiptBatchLimiters.pruneIdle();
+      _keyAnnounceCooldown.pruneOld();
       unawaited(_flushAllSpooled());
     });
 
@@ -526,7 +545,7 @@ class AirGridMeshService {
     _messageCache.add(packet.messageId);
 
     // Display locally.
-    _messageController.add(AirGridMessage.fromPacket(packet, localNodeId));
+    _emitMessage(AirGridMessage.fromPacket(packet, localNodeId));
 
     final targets = _transport.connectedEndpoints.toList();
     if (targets.isNotEmpty) {
@@ -596,7 +615,7 @@ class AirGridMeshService {
     _messageCache.add(packet.messageId);
 
     // Emit a local copy so the sender sees their own transmission.
-    _messageController.add(
+    _emitMessage(
       AirGridMessage.fromPacket(
         packet.copyWith(content: '[walkie]'),
         localNodeId,
@@ -967,8 +986,39 @@ class AirGridMeshService {
     return (plaintext: plaintext, dropped: false);
   }
 
-  void _emitStatus(String messageId, DeliveryStatus status) =>
-      _statusController.add((messageId: messageId, status: status));
+  // In-flight packet handlers can finish after [dispose] has closed the
+  // controllers; adding to a closed controller throws, so drop the event.
+  void _emitMessage(AirGridMessage message) {
+    if (_messageController.isClosed) return;
+    _messageController.add(message);
+  }
+
+  void _emitPeers(List<MeshPeer> peers) {
+    if (_peerController.isClosed) return;
+    _peerController.add(peers);
+  }
+
+  void _emitStatus(String messageId, DeliveryStatus status) {
+    if (_statusController.isClosed) return;
+    _statusController.add((messageId: messageId, status: status));
+  }
+
+  /// Sends relay bytes from a deferred (jittered) callback.
+  ///
+  /// These run up to a few hundred ms after being scheduled, so the mesh may
+  /// have been stopped or disposed in between. The transport throws when it has
+  /// no endpoints; that must not escape as an unhandled async error.
+  void _relayBytes(List<String> targets, Uint8List bytes) {
+    if (_disposed) return;
+    unawaited(
+      _transport.sendToEndpoints(targets, bytes).catchError((Object e) {
+        AirGridLogger.log(
+          LogCategory.rebroadcast,
+          'Relay send skipped: transport unavailable',
+        );
+      }),
+    );
+  }
 
   /// Sends [packet] to a directly connected [peer].
   ///
@@ -1034,7 +1084,7 @@ class AirGridMeshService {
         }
       }
 
-      if (!_spoolPacket(packet)) {
+      if (!_spoolPacket(packet, statusMessageId: statusMessageId)) {
         _emitStatus(statusMessageId, DeliveryStatus.failed);
         return PrivateSendResult.failed;
       }
@@ -1062,7 +1112,7 @@ class AirGridMeshService {
         : _transport.connectedEndpoints.toList();
 
     if (targets.isEmpty) {
-      if (!_spoolPacket(packet)) {
+      if (!_spoolPacket(packet, statusMessageId: statusMessageId)) {
         _emitStatus(statusMessageId, DeliveryStatus.failed);
         return PrivateSendResult.failed;
       }
@@ -1127,7 +1177,7 @@ class AirGridMeshService {
     );
 
     _messageCache.add(packet.messageId);
-    _messageController.add(
+    _emitMessage(
       AirGridMessage.fromPacket(
         packet.copyWith(content: validatedContent),
         _identity.nodeId,
@@ -1270,7 +1320,7 @@ class AirGridMeshService {
     _messageCache.add(packet.messageId);
 
     // Show the message locally as pending immediately.
-    _messageController.add(
+    _emitMessage(
       AirGridMessage.fromPacket(
         packet.copyWith(content: validatedContent),
         _identity.nodeId,
@@ -1328,7 +1378,7 @@ class AirGridMeshService {
 
     if (emitLocalMessage) {
       final localNodeId = _identity.nodeId;
-      _messageController.add(
+      _emitMessage(
         AirGridMessage.fromPacket(
           packet.copyWith(content: '[photo]'),
           localNodeId,
@@ -1394,7 +1444,7 @@ class AirGridMeshService {
 
     if (emitLocalMessage) {
       final localNodeId = _identity.nodeId;
-      _messageController.add(
+      _emitMessage(
         AirGridMessage.fromPacket(
           packet.copyWith(content: '[photo]'),
           localNodeId,
@@ -1464,7 +1514,7 @@ class AirGridMeshService {
       final audioContent = audio.source == AudioAttachmentPayload.sourceWalkie
           ? '[walkie]'
           : '[voice]';
-      _messageController.add(
+      _emitMessage(
         AirGridMessage.fromPacket(
           packet.copyWith(content: audioContent),
           localNodeId,
@@ -1531,7 +1581,7 @@ class AirGridMeshService {
       final audioContent = audio.source == AudioAttachmentPayload.sourceWalkie
           ? '[walkie]'
           : '[voice]';
-      _messageController.add(
+      _emitMessage(
         AirGridMessage.fromPacket(
           packet.copyWith(content: audioContent),
           localNodeId,
@@ -1596,7 +1646,7 @@ class AirGridMeshService {
 
     if (emitLocalMessage) {
       final localNodeId = _identity.nodeId;
-      _messageController.add(
+      _emitMessage(
         AirGridMessage.fromPacket(
           packet.copyWith(content: '[file]'),
           localNodeId,
@@ -1660,7 +1710,7 @@ class AirGridMeshService {
 
     if (emitLocalMessage) {
       final localNodeId = _identity.nodeId;
-      _messageController.add(
+      _emitMessage(
         AirGridMessage.fromPacket(
           packet.copyWith(content: '[file]'),
           localNodeId,
@@ -1686,6 +1736,7 @@ class AirGridMeshService {
   }
 
   Future<void> dispose() async {
+    _disposed = true;
     _spoolRetryTimer.cancel();
     await _eventSub.cancel();
     await _messageController.close();
@@ -1723,7 +1774,7 @@ class AirGridMeshService {
           // immediately when a direct route appears, even before key_announce.
           unawaited(_flushSpool(nodeId, preferredEndpointId: endpointId));
         }
-        _peerController.add(peers);
+        _emitPeers(peers);
         AirGridLogger.log(
           LogCategory.connection,
           'Peer joined: $endpointId ($displayName) - total: ${_peers.length}',
@@ -1736,7 +1787,7 @@ class AirGridMeshService {
         if (disconnectedNodeId != null) {
           unawaited(_contactStore.markOffline(disconnectedNodeId));
         }
-        _peerController.add(peers);
+        _emitPeers(peers);
         AirGridLogger.log(
           LogCategory.connection,
           'Peer left: $endpointId - total: ${_peers.length}',
@@ -1757,6 +1808,7 @@ class AirGridMeshService {
     Uint8List bytes, {
     bool fromAssembly = false,
   }) async {
+    if (_disposed) return;
     // -- Gate 0: decode (needed early to check packet type for rate limiting) -
     final packet = TransportCodec.decode(bytes);
     if (packet == null) {
@@ -2017,11 +2069,11 @@ class AirGridMeshService {
                   isPrivate: isPrivate,
                 );
           if (emitted != null) {
-            _messageController.add(emitted);
+            _emitMessage(emitted);
           }
         } else {
           final displayContent = plaintext ?? '[encrypted message]';
-          _messageController.add(
+          _emitMessage(
             AirGridMessage.fromPacket(
               packet.copyWith(content: displayContent),
               localNodeId,
@@ -2038,7 +2090,7 @@ class AirGridMeshService {
         );
       } else {
         // Unsupported encryption version or missing metadata - show placeholder.
-        _messageController.add(
+        _emitMessage(
           AirGridMessage.fromPacket(
             packet.copyWith(content: '[encrypted message]'),
             localNodeId,
@@ -2082,11 +2134,11 @@ class AirGridMeshService {
               isPrivate: isPrivate,
             );
       if (emitted != null) {
-        _messageController.add(emitted);
+        _emitMessage(emitted);
       }
     } else {
       // Emit to UI before mutating the packet.
-      _messageController.add(
+      _emitMessage(
         AirGridMessage.fromPacket(
           packet,
           localNodeId,
@@ -2131,7 +2183,7 @@ class AirGridMeshService {
       final delayMs = _jitterOverrideMs ?? decision.delayMs;
       void send() {
         final encoded = TransportCodec.encode(forwardPacket);
-        _transport.sendToEndpoints(targets, encoded);
+        _relayBytes(targets, encoded);
         AirGridLogger.log(
           LogCategory.rebroadcast,
           'Rebroadcast ${packet.messageId} -> ${targets.length} peer(s) '
@@ -2195,7 +2247,7 @@ class AirGridMeshService {
     final delayMs = _jitterOverrideMs ?? decision.delayMs;
     void send() {
       final encoded = TransportCodec.encode(forwardPacket);
-      _transport.sendToEndpoints(targets, encoded);
+      _relayBytes(targets, encoded);
       AirGridLogger.log(
         LogCategory.rebroadcast,
         'Rebroadcast location_update ${packet.messageId} '
@@ -2480,10 +2532,7 @@ class AirGridMeshService {
           );
           final delayMs = _jitterOverrideMs ?? decision.delayMs;
           void send() {
-            _transport.sendToEndpoints(
-              targets,
-              TransportCodec.encode(forwardFrag),
-            );
+            _relayBytes(targets, TransportCodec.encode(forwardFrag));
             AirGridLogger.log(
               LogCategory.rebroadcast,
               'Relayed fragment ${fragment.messageId} '
@@ -2541,7 +2590,7 @@ class AirGridMeshService {
       nodeId: nodeId,
       encryptionReady: true,
     );
-    _peerController.add(peers);
+    _emitPeers(peers);
     unawaited(_flushSpool(nodeId, preferredEndpointId: endpointId));
 
     // Update the known contact's direct endpoint now that identity is confirmed.
@@ -2592,9 +2641,7 @@ class AirGridMeshService {
         .firstOrNull;
     if (recipientEndpoint != null && recipientEndpoint != fromEndpointId) {
       for (final outgoing in PacketFragmenter.fragment(packet)) {
-        _transport.sendToEndpoints([
-          recipientEndpoint,
-        ], TransportCodec.encode(outgoing));
+        _relayBytes([recipientEndpoint], TransportCodec.encode(outgoing));
       }
       AirGridLogger.log(
         LogCategory.routing,
@@ -2621,10 +2668,7 @@ class AirGridMeshService {
       );
       final delayMs = _jitterOverrideMs ?? decision.delayMs;
       void send() {
-        _transport.sendToEndpoints(
-          targets,
-          TransportCodec.encode(forwardPacket),
-        );
+        _relayBytes(targets, TransportCodec.encode(forwardPacket));
         AirGridLogger.log(
           LogCategory.rebroadcast,
           'Relayed private ${packet.messageId} to ${targets.length} peer(s)',
@@ -2652,7 +2696,7 @@ class AirGridMeshService {
   /// Returns false for packets that can never be delivered — currently only
   /// packets too large to encode. Callers that report delivery status must
   /// not claim success when this returns false.
-  bool _spoolPacket(AirGridPacket packet) {
+  bool _spoolPacket(AirGridPacket packet, {String? statusMessageId}) {
     final rid = packet.recipientNodeId!;
     final ttl = const Duration(seconds: AirGridConstants.kSpoolTtlSeconds);
 
@@ -2669,7 +2713,7 @@ class AirGridMeshService {
 
     // Prune expired entries across all recipients before inserting.
     for (final entries in _spool.values) {
-      entries.removeWhere((e) => e.isExpired(ttl, clock: _spoolClock));
+      _dropExpired(entries, ttl);
     }
     _spool.removeWhere((_, entries) => entries.isEmpty);
 
@@ -2686,7 +2730,13 @@ class AirGridMeshService {
 
     _spool
         .putIfAbsent(rid, () => [])
-        .add(_SpoolEntry(packet, clock: _spoolClock));
+        .add(
+          _SpoolEntry(
+            packet,
+            clock: _spoolClock,
+            statusMessageId: statusMessageId,
+          ),
+        );
     AirGridLogger.log(
       LogCategory.routing,
       'Spooled ${packet.messageId} for $rid '
@@ -2702,6 +2752,26 @@ class AirGridMeshService {
       unawaited(_flushSpool(rid, preferredEndpointId: endpointId));
     }
     return true;
+  }
+
+  /// Removes expired entries from [entries] and reports each user message among
+  /// them as failed. A spooled send was already reported as `sent`; without
+  /// this the message would vanish on TTL expiry while the sender kept seeing a
+  /// successful delivery.
+  void _dropExpired(List<_SpoolEntry> entries, Duration ttl) {
+    final expired = entries
+        .where((e) => e.isExpired(ttl, clock: _spoolClock))
+        .toList();
+    if (expired.isEmpty) return;
+    entries.removeWhere(expired.contains);
+    for (final entry in expired) {
+      final id = entry.statusMessageId;
+      if (id != null) _emitStatus(id, DeliveryStatus.failed);
+      AirGridLogger.log(
+        LogCategory.routing,
+        'Spooled ${entry.packet.messageId} expired undelivered',
+      );
+    }
   }
 
   /// Whether [packet] can be serialised within
@@ -2722,12 +2792,48 @@ class AirGridMeshService {
   /// and removes them from the spool.
   ///
   /// Called from [_markDirectPeerReady] when a direct peer is fully identified.
+  ///
+  /// Flushes for one recipient run strictly one after another. Several call
+  /// sites start a flush (peer connected, a message spooled, the retry timer);
+  /// two overlapping runs would each read the same entries and send every one
+  /// twice.
   Future<void> _flushSpool(
     String recipientNodeId, {
     String? preferredEndpointId,
+  }) {
+    final previous = _spoolFlushes[recipientNodeId] ?? Future<void>.value();
+    late final Future<void> next;
+    next = previous
+        .catchError((Object _) {})
+        .then(
+          (_) => _flushSpoolNow(
+            recipientNodeId,
+            preferredEndpointId: preferredEndpointId,
+          ),
+        )
+        .whenComplete(() {
+          if (identical(_spoolFlushes[recipientNodeId], next)) {
+            _spoolFlushes.remove(recipientNodeId);
+          }
+        });
+    _spoolFlushes[recipientNodeId] = next;
+    return next;
+  }
+
+  Future<void> _flushSpoolNow(
+    String recipientNodeId, {
+    String? preferredEndpointId,
   }) async {
+    final ttl = const Duration(seconds: AirGridConstants.kSpoolTtlSeconds);
     final entries = _spool[recipientNodeId];
-    if (entries == null || entries.isEmpty) return;
+    if (entries == null) return;
+    // Expire first, so a message that can never be delivered is reported as
+    // failed even while nobody is connected to carry it.
+    _dropExpired(entries, ttl);
+    if (entries.isEmpty) {
+      _spool.remove(recipientNodeId);
+      return;
+    }
 
     final connected = _transport.connectedEndpoints.toList();
     final mappedEndpoints = _endpointToNodeId.entries
@@ -2755,16 +2861,9 @@ class AirGridMeshService {
       return;
     }
 
-    final ttl = const Duration(seconds: AirGridConstants.kSpoolTtlSeconds);
-    final valid = entries
-        .where((e) => !e.isExpired(ttl, clock: _spoolClock))
-        .toList();
-    if (valid.isEmpty) {
-      _spool.remove(recipientNodeId);
-      return;
-    }
-
-    final remaining = <_SpoolEntry>[];
+    // Snapshot: entries may be added to the live list while sends are awaited.
+    final valid = List<_SpoolEntry>.of(entries);
+    final deliveredEntries = <_SpoolEntry>{};
 
     for (final entry in valid) {
       var delivered = false;
@@ -2782,13 +2881,13 @@ class AirGridMeshService {
       }
 
       if (delivered) {
+        deliveredEntries.add(entry);
         AirGridLogger.log(
           LogCategory.routing,
           'Flushed spooled ${entry.packet.messageId} to $recipientNodeId '
           'via $deliveredVia',
         );
       } else {
-        remaining.add(entry);
         AirGridLogger.log(
           LogCategory.routing,
           'Flush failed for spooled ${entry.packet.messageId} to $recipientNodeId; keeping queued',
@@ -2796,10 +2895,13 @@ class AirGridMeshService {
       }
     }
 
-    if (remaining.isEmpty) {
-      _spool.remove(recipientNodeId);
-    } else {
-      _spool[recipientNodeId] = remaining;
+    // Remove only what was delivered, from the list as it is now. Replacing the
+    // list with a snapshot-derived one would drop anything spooled during the
+    // awaits above.
+    final current = _spool[recipientNodeId];
+    if (current != null) {
+      current.removeWhere(deliveredEntries.contains);
+      if (current.isEmpty) _spool.remove(recipientNodeId);
     }
   }
 
@@ -2954,7 +3056,7 @@ class AirGridMeshService {
       final delayMs = _jitterOverrideMs ?? decision.delayMs;
       void send() {
         final encoded = TransportCodec.encode(forwardPacket);
-        _transport.sendToEndpoints(targets, encoded);
+        _relayBytes(targets, encoded);
         AirGridLogger.log(
           LogCategory.rebroadcast,
           'Rebroadcast key_announce for ${packet.senderNodeId} '

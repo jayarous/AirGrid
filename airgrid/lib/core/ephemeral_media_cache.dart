@@ -8,13 +8,27 @@ import 'package:path_provider/path_provider.dart';
 class EphemeralMediaCache {
   static const String _cacheFolderName = 'airgrid_media_cache';
 
+  static final RegExp _unsafeIdChars = RegExp(r'[^A-Za-z0-9_-]');
+  static final RegExp _unsafeNameChars = RegExp(r'[\x00-\x1F\x7F/\\:*?"<>|]');
+
   Future<Directory> _ensureCacheDir() async {
     final tempDir = await getTemporaryDirectory();
     final cacheDir = Directory(p.join(tempDir.path, _cacheFolderName));
-    if (!await cacheDir.exists()) {
-      await cacheDir.create(recursive: true);
-    }
+    // `recursive: true` is idempotent, so there is no exists-then-create race.
+    await cacheDir.create(recursive: true);
     return cacheDir;
+  }
+
+  /// The transfer id of a received transfer comes off the wire, so it is
+  /// peer-controlled. Reduce it to a single safe path segment.
+  static String _safeSegment(String value) {
+    final cleaned = value.replaceAll(_unsafeIdChars, '_');
+    return cleaned.isEmpty ? '_' : cleaned;
+  }
+
+  static String _safeFileName(String fileName) {
+    final base = p.basename(fileName.replaceAll('\\', '/'));
+    return base.replaceAll(_unsafeNameChars, '_');
   }
 
   Future<String> writeMediaBytes(
@@ -24,11 +38,23 @@ class EphemeralMediaCache {
     String? fileName,
   }) async {
     final dir = await _ensureCacheDir();
-    final ext = extension.startsWith('.') ? extension : '.$extension';
+    final rawExt = extension.startsWith('.')
+        ? extension.substring(1)
+        : extension;
+    final cleanExt = rawExt.replaceAll(_unsafeIdChars, '');
+    final ext = cleanExt.isEmpty ? '.bin' : '.$cleanExt';
     final safeFileName = fileName == null || fileName.isEmpty
         ? ''
-        : '_${p.basename(fileName)}';
-    final filePath = p.join(dir.path, '$transferId$safeFileName$ext');
+        : '_${_safeFileName(fileName)}';
+    final filePath = p.join(
+      dir.path,
+      '${_safeSegment(transferId)}$safeFileName$ext',
+    );
+    // Belt and braces: whatever the name sanitising above missed, never write
+    // outside the cache directory.
+    if (!p.isWithin(dir.path, filePath)) {
+      throw ArgumentError.value(transferId, 'transferId', 'unsafe cache path');
+    }
     final file = File(filePath);
     await file.writeAsBytes(bytes, flush: true);
     return filePath;

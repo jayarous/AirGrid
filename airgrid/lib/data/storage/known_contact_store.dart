@@ -84,6 +84,55 @@ abstract class KnownContactStore {
 
 // ---------------------------------------------------------------------------
 
+/// Upper bound on remembered contacts. A key_announce with a fresh node id
+/// creates a record, so without a cap a spamming peer grows the persisted blob
+/// (and every rewrite of it) without limit.
+const int kMaxKnownContacts = 2000;
+
+/// Merges an announced [incoming] contact over what is already stored.
+///
+/// Local-only flags always survive an ordinary re-announce. They do not all
+/// survive a *key change*: [walkieAlwaysOn] auto-starts a live voice session,
+/// and it was granted to the previous key, so it is cleared when the same node
+/// id shows up with a different public key. (Trust and block are deliberately
+/// kept: key changes are already surfaced to the user by the mesh layer.)
+KnownContact _mergeUpsert(KnownContact? existing, KnownContact incoming) {
+  if (existing == null) return incoming;
+  final keyChanged =
+      existing.publicKeyBase64.isNotEmpty &&
+      existing.publicKeyBase64 != incoming.publicKeyBase64;
+  return incoming.copyWith(
+    lastEndpointId: incoming.lastEndpointId ?? existing.lastEndpointId,
+    isBlocked: existing.isBlocked,
+    isTrusted: existing.isTrusted,
+    walkieAlwaysOn: keyChanged ? false : existing.walkieAlwaysOn,
+    isChatClosed: existing.isChatClosed,
+  );
+}
+
+/// Drops the least-recently-seen contacts once [contacts] exceeds
+/// [kMaxKnownContacts]. Contacts the user acted on (blocked, trusted, chat
+/// closed, walkie always-on) and [keep] are never evicted.
+void _evictOverflow(Map<String, KnownContact> contacts, {String? keep}) {
+  final overflow = contacts.length - kMaxKnownContacts;
+  if (overflow <= 0) return;
+  final candidates =
+      contacts.values
+          .where(
+            (c) =>
+                c.nodeId != keep &&
+                !c.isBlocked &&
+                !c.isTrusted &&
+                !c.isChatClosed &&
+                !c.walkieAlwaysOn,
+          )
+          .toList()
+        ..sort((a, b) => a.lastSeenAt.compareTo(b.lastSeenAt));
+  for (final c in candidates.take(overflow)) {
+    contacts.remove(c.nodeId);
+  }
+}
+
 /// [SharedPreferences]-backed [KnownContactStore].
 ///
 /// The in-memory map is always mutated synchronously; SharedPreferences writes
@@ -104,19 +153,33 @@ class SharedPrefsKnownContactStore implements KnownContactStore {
     return SharedPrefsKnownContactStore._(prefs);
   }
 
+  /// Where a blob that could not be fully read is kept. The next [_persist]
+  /// overwrites [_prefsKey], so without this copy one bad record would turn
+  /// into the permanent loss of every contact.
+  static const _quarantineKey = 'airgrid_known_contacts_corrupt';
+
   void _loadFromPrefs() {
     final raw = _prefs.getString(_prefsKey);
     if (raw == null) return;
+    var damaged = false;
     try {
       final list = jsonDecode(raw) as List<dynamic>;
       for (final item in list) {
-        final c = KnownContact.fromJson(item as Map<String, dynamic>);
-        _contacts[c.nodeId] = c;
+        // Parse record by record so one bad entry costs one contact, not all.
+        try {
+          final c = KnownContact.fromJson(item as Map<String, dynamic>);
+          _contacts[c.nodeId] = c;
+        } catch (_) {
+          damaged = true;
+        }
       }
-      _emit();
     } catch (_) {
-      // Corrupted data — start fresh.
+      damaged = true;
     }
+    if (damaged && _prefs.getString(_quarantineKey) == null) {
+      unawaited(_persistSafely(() => _prefs.setString(_quarantineKey, raw)));
+    }
+    if (_contacts.isNotEmpty) _emit();
   }
 
   Future<void> _persist() async {
@@ -124,7 +187,24 @@ class SharedPrefsKnownContactStore implements KnownContactStore {
     await _prefs.setString(_prefsKey, json);
   }
 
-  void _emit() => _controller.add(List.unmodifiable(_contacts.values.toList()));
+  /// Fire-and-forget persistence that never surfaces as an unhandled error.
+  /// The in-memory map stays authoritative for this session.
+  void _persistInBackground() {
+    unawaited(_persistSafely(_persist));
+  }
+
+  Future<void> _persistSafely(Future<Object?> Function() write) async {
+    try {
+      await write();
+    } catch (_) {
+      // Best effort: a failed write must not crash the caller.
+    }
+  }
+
+  void _emit() {
+    if (_controller.isClosed) return;
+    _controller.add(List.unmodifiable(_contacts.values.toList()));
+  }
 
   @override
   Stream<List<KnownContact>> get contactsStream => _controller.stream;
@@ -136,17 +216,10 @@ class SharedPrefsKnownContactStore implements KnownContactStore {
   @override
   Future<void> upsert(KnownContact contact) async {
     final existing = _contacts[contact.nodeId];
-    _contacts[contact.nodeId] = existing == null
-        ? contact
-        : contact.copyWith(
-            lastEndpointId: contact.lastEndpointId ?? existing.lastEndpointId,
-            isBlocked: existing.isBlocked,
-            isTrusted: existing.isTrusted,
-            walkieAlwaysOn: existing.walkieAlwaysOn,
-            isChatClosed: existing.isChatClosed,
-          );
+    _contacts[contact.nodeId] = _mergeUpsert(existing, contact);
+    _evictOverflow(_contacts, keep: contact.nodeId);
     _emit();
-    unawaited(_persist());
+    _persistInBackground();
   }
 
   @override
@@ -155,7 +228,7 @@ class SharedPrefsKnownContactStore implements KnownContactStore {
     if (c == null || c.lastEndpointId == null) return;
     _contacts[nodeId] = c.copyWith(clearEndpointId: true);
     _emit();
-    unawaited(_persist());
+    _persistInBackground();
   }
 
   @override
@@ -164,7 +237,7 @@ class SharedPrefsKnownContactStore implements KnownContactStore {
     if (c == null || c.isBlocked) return;
     _contacts[nodeId] = c.copyWith(isBlocked: true);
     _emit();
-    unawaited(_persist());
+    _persistInBackground();
   }
 
   @override
@@ -173,7 +246,7 @@ class SharedPrefsKnownContactStore implements KnownContactStore {
     if (c == null || !c.isBlocked) return;
     _contacts[nodeId] = c.copyWith(isBlocked: false);
     _emit();
-    unawaited(_persist());
+    _persistInBackground();
   }
 
   @override
@@ -189,7 +262,7 @@ class SharedPrefsKnownContactStore implements KnownContactStore {
     if (c == null || c.isTrusted) return;
     _contacts[nodeId] = c.copyWith(isTrusted: true);
     _emit();
-    unawaited(_persist());
+    _persistInBackground();
   }
 
   @override
@@ -198,7 +271,7 @@ class SharedPrefsKnownContactStore implements KnownContactStore {
     if (c == null || !c.isTrusted) return;
     _contacts[nodeId] = c.copyWith(isTrusted: false, walkieAlwaysOn: false);
     _emit();
-    unawaited(_persist());
+    _persistInBackground();
   }
 
   @override
@@ -207,7 +280,7 @@ class SharedPrefsKnownContactStore implements KnownContactStore {
     if (c == null || c.walkieAlwaysOn == enabled) return;
     _contacts[nodeId] = c.copyWith(walkieAlwaysOn: enabled);
     _emit();
-    unawaited(_persist());
+    _persistInBackground();
   }
 
   @override
@@ -223,7 +296,7 @@ class SharedPrefsKnownContactStore implements KnownContactStore {
     if (c == null || c.isChatClosed) return;
     _contacts[nodeId] = c.copyWith(isChatClosed: true);
     _emit();
-    unawaited(_persist());
+    _persistInBackground();
   }
 
   @override
@@ -232,7 +305,7 @@ class SharedPrefsKnownContactStore implements KnownContactStore {
     if (c == null || !c.isChatClosed) return;
     _contacts[nodeId] = c.copyWith(isChatClosed: false);
     _emit();
-    unawaited(_persist());
+    _persistInBackground();
   }
 
   @override
@@ -260,7 +333,10 @@ class InMemoryKnownContactStore implements KnownContactStore {
   final _contacts = <String, KnownContact>{};
   final _controller = StreamController<List<KnownContact>>.broadcast();
 
-  void _emit() => _controller.add(List.unmodifiable(_contacts.values.toList()));
+  void _emit() {
+    if (_controller.isClosed) return;
+    _controller.add(List.unmodifiable(_contacts.values.toList()));
+  }
 
   @override
   Stream<List<KnownContact>> get contactsStream => _controller.stream;
@@ -272,15 +348,8 @@ class InMemoryKnownContactStore implements KnownContactStore {
   @override
   Future<void> upsert(KnownContact contact) async {
     final existing = _contacts[contact.nodeId];
-    _contacts[contact.nodeId] = existing == null
-        ? contact
-        : contact.copyWith(
-            lastEndpointId: contact.lastEndpointId ?? existing.lastEndpointId,
-            isBlocked: existing.isBlocked,
-            isTrusted: existing.isTrusted,
-            walkieAlwaysOn: existing.walkieAlwaysOn,
-            isChatClosed: existing.isChatClosed,
-          );
+    _contacts[contact.nodeId] = _mergeUpsert(existing, contact);
+    _evictOverflow(_contacts, keep: contact.nodeId);
     _emit();
   }
 

@@ -108,12 +108,18 @@ class WalkieSessionController {
       return true;
     }
 
+    // The send was awaited, so the state may have moved on: the peer's accept
+    // can land while the send is still in flight. Clean up only if the invite
+    // we sent is still the live one; otherwise this would wipe a session that
+    // was just established.
     _updateWalkie(
-      (w) => w.copyWith(
-        lastError: 'Failed to send invite',
-        clearInvite: true,
-        clearSessionActivePeerNodeId: true,
-      ),
+      (w) => w.inviteSessionId == sessionId
+          ? w.copyWith(
+              lastError: 'Failed to send invite',
+              clearInvite: true,
+              clearSessionActivePeerNodeId: true,
+            )
+          : w,
     );
     return false;
   }
@@ -124,8 +130,35 @@ class WalkieSessionController {
     final sessionId = state.walkie.inviteSessionId;
     if (invitePeerId == null || sessionId == null) return false;
 
+    // Only an invite someone else sent us can be accepted. Accepting our own
+    // outgoing invite would send an accept carrying our own session id (which
+    // the peer ignores) while locally activating a session they never joined.
+    if (!state.walkie.inviteIsIncoming) return false;
+
     final peer = _findPeer(invitePeerId);
-    if (peer == null) return false;
+    if (peer == null) {
+      _updateWalkie(
+        (w) => w.copyWith(lastError: 'That person is no longer nearby'),
+      );
+      return false;
+    }
+
+    // Accepting while already in a session with someone else switches peers.
+    // Tell the old peer, or their side stays live with nobody on the other end.
+    final previousPeerId = state.walkie.sessionActivePeerNodeId;
+    if (previousPeerId != null && previousPeerId != invitePeerId) {
+      final previousPeer = _findPeer(previousPeerId);
+      if (previousPeer != null) {
+        await _sendPrivateMessage(
+          previousPeer,
+          WalkieControlMessage(
+            action: _walkieControlActionEnd,
+            sessionId: previousPeerId,
+          ).toWire(),
+          allowPlaintextFallback: true,
+        );
+      }
+    }
 
     final result = await _sendPrivateMessage(
       peer,
@@ -265,7 +298,14 @@ class WalkieSessionController {
           ),
         );
         if (_isTrustedNode(peerNodeId) && _isWalkieAlwaysOn(peerNodeId)) {
-          unawaited(acceptInvite());
+          unawaited(
+            acceptInvite().catchError((Object _) {
+              _updateWalkie(
+                (w) => w.copyWith(lastError: 'Failed to accept invite'),
+              );
+              return false;
+            }),
+          );
         }
         return;
       case _walkieControlActionAccept:

@@ -146,6 +146,13 @@ class PacketFragmenter {
       _buckets[origId] = bucket;
     }
 
+    // Fragment metadata is plaintext, so a peer can claim any count for an id
+    // it has seen. A fragment that disagrees with the bucket it lands in is
+    // either a forgery or corruption: ignore it. Accepting it would index past
+    // the end of the slot list, or declare the bucket complete while slots are
+    // still empty.
+    if (bucket.slots.length != count) return null;
+
     if (bucket.slots[idx] != null) return null; // duplicate slot
     bucket.slots[idx] = fragment;
     bucket.filled++;
@@ -153,13 +160,19 @@ class PacketFragmenter {
 
     if (bucket.filled < count) return null;
 
-    // All fragments present -- concatenate and decode.
-    final bytes = BytesBuilder(copy: false);
-    for (final frag in bucket.slots) {
-      bytes.add(base64.decode(frag!.content));
-    }
+    // All fragments present -- concatenate and decode. Fragment content comes
+    // from an untrusted peer, so a bad payload drops the transfer rather than
+    // throwing into the caller.
     _buckets.remove(origId);
-    return TransportCodec.decode(bytes.toBytes());
+    try {
+      final bytes = BytesBuilder(copy: false);
+      for (final frag in bucket.slots) {
+        bytes.add(base64.decode(frag!.content));
+      }
+      return TransportCodec.decode(bytes.toBytes());
+    } on FormatException {
+      return null;
+    }
   }
 
   int _bytesInFlight() {

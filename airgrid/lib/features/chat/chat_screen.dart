@@ -30,6 +30,7 @@ import 'package:flutter_image_compress/flutter_image_compress.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:mime/mime.dart';
+import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:record/record.dart';
@@ -752,7 +753,12 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     }
 
     final tempDir = await getTemporaryDirectory();
-    final filePath = '${tempDir.path}\\airgrid_voice_${const Uuid().v4()}.m4a';
+    // Join with the platform separator. A hard-coded backslash is only a
+    // separator on Windows; on Android it became part of the file name.
+    final filePath = p.join(
+      tempDir.path,
+      'airgrid_voice_${const Uuid().v4()}.m4a',
+    );
 
     try {
       await _audioRecorder.start(
@@ -848,8 +854,12 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
 
     final controller = ref.read(chatControllerProvider.notifier);
     controller.beginForegroundCriticalAction();
+    // Until the payload is handed to the send pipeline, the recording is ours:
+    // every early return below (too short, too long, unreadable, mesh not
+    // ready, peer offline) used to leave the .m4a behind in tmp.
+    String? recordedPath;
+    var handedToSend = false;
     try {
-      String? recordedPath;
       try {
         recordedPath = await _audioRecorder.stop();
       } catch (_) {
@@ -994,9 +1004,19 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
         return;
       }
 
+      handedToSend = true;
       await _sendAudioPayload(payload);
     } finally {
       controller.endForegroundCriticalAction();
+      final leftover = recordedPath;
+      if (!handedToSend && leftover != null && leftover.isNotEmpty) {
+        try {
+          final leftoverFile = File(leftover);
+          if (await leftoverFile.exists()) await leftoverFile.delete();
+        } catch (_) {
+          // Best-effort cleanup only.
+        }
+      }
     }
   }
 

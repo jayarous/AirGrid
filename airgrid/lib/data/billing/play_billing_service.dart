@@ -137,9 +137,20 @@ class PlayBillingService implements BillingService {
 
   @override
   Future<PurchaseResult> purchase(String basePlanId) async {
-    final response = await _iap.queryProductDetails({
-      SubscriptionCatalog.productId,
-    });
+    final ProductDetailsResponse response;
+    try {
+      response = await _iap.queryProductDetails({
+        SubscriptionCatalog.productId,
+      });
+    } on Exception catch (error) {
+      // loadOffers guards this call; purchase must too, or a PlatformException
+      // escapes into the paywall and leaves its buy button frozen.
+      AirGridLogger.log(
+        LogCategory.billing,
+        'Billing product query threw during purchase: $error',
+      );
+      return const PurchaseResult(PurchaseOutcome.unavailable);
+    }
     if (response.error != null) {
       return const PurchaseResult(PurchaseOutcome.unavailable);
     }
@@ -169,10 +180,12 @@ class PlayBillingService implements BillingService {
       );
       if (!started) {
         _pendingPurchase = null;
+        _periodInFlight = null;
         return const PurchaseResult(PurchaseOutcome.error);
       }
     } on Exception catch (error) {
       _pendingPurchase = null;
+      _periodInFlight = null;
       return PurchaseResult(PurchaseOutcome.error, message: '$error');
     }
 
@@ -234,7 +247,7 @@ class PlayBillingService implements BillingService {
         case PurchaseStatus.restored:
           if (purchase.productID != SubscriptionCatalog.productId) continue;
           entitlement = SubscriptionCatalog.entitlementFor(
-            purchaseToken: purchase.purchaseID ?? '',
+            purchaseToken: _tokenOf(purchase),
             verifiedAt: _clock(),
             period: _periodInFlight,
           );
@@ -244,7 +257,7 @@ class PlayBillingService implements BillingService {
           );
           // Play requires acknowledgement, or it refunds after three days.
           if (purchase.pendingCompletePurchase) {
-            unawaited(_iap.completePurchase(purchase));
+            unawaited(_acknowledge(purchase));
           }
         case PurchaseStatus.canceled:
           outcome ??= const PurchaseResult(PurchaseOutcome.userCancelled);
@@ -263,15 +276,54 @@ class PlayBillingService implements BillingService {
     }
 
     if (entitlement != null) {
-      _updates.add(entitlement);
+      if (!_updates.isClosed) _updates.add(entitlement);
       _completeRestore(entitlement);
-    } else {
+    } else if (purchases.isEmpty) {
       // An empty replay is Play saying "no active subscription", which is real
       // information: the user is on the free tier.
+      //
+      // Only an *empty* batch says that. This handler also sees every purchase
+      // event, so a non-empty batch with nothing purchased for our product — a
+      // cancelled or pending purchase, an error, another product, a stale
+      // replay — proves nothing about the subscription. Resolving a pending
+      // restore to free from one would downgrade a cached Plus user, against
+      // the "null means keep what is cached" contract. Such a restore waits for
+      // a real answer or for [restoreTimeout].
       _completeRestore(Entitlement.free);
     }
 
+    // The period belongs to one purchase attempt. Once that attempt has reached
+    // a terminal state, a later event (a delayed replay, an upgrade made in the
+    // Play subscription centre) must not inherit it.
+    if (outcome != null && outcome.outcome != PurchaseOutcome.pending) {
+      _periodInFlight = null;
+    }
+
     if (outcome != null) _completePurchase(outcome);
+  }
+
+  /// The Play purchase token, or the order id, never an empty string.
+  ///
+  /// An empty token would compare equal to another empty token in
+  /// `carryForwardPeriod` and carry a stale period across unrelated purchases.
+  static String _tokenOf(PurchaseDetails purchase) {
+    final id = purchase.purchaseID;
+    if (id != null && id.isNotEmpty) return id;
+    final token = purchase.verificationData.serverVerificationData;
+    return token.isNotEmpty ? token : 'unknown:${purchase.productID}';
+  }
+
+  Future<void> _acknowledge(PurchaseDetails purchase) async {
+    try {
+      await _iap.completePurchase(purchase);
+    } on Exception catch (error) {
+      // Play re-delivers an unacknowledged purchase on the next start, which
+      // retries this. Log it; it must not surface as an unhandled error.
+      AirGridLogger.log(
+        LogCategory.billing,
+        'Billing acknowledgement failed: $error',
+      );
+    }
   }
 
   void _completeRestore(Entitlement? result) {

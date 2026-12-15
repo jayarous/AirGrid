@@ -85,6 +85,14 @@ class RateLimiter {
     final elapsed = now.difference(_lastRefill);
     final tokensToAdd = elapsed.inMicroseconds / 1000000.0 * tokensPerSecond;
 
+    if (elapsed.isNegative) {
+      // The clock moved backwards (NTP or a manual change). Re-anchor so
+      // refills resume from now, instead of stalling until the old time is
+      // reached again.
+      _lastRefill = now;
+      return;
+    }
+
     if (tokensToAdd > 0) {
       _tokens = (_tokens + tokensToAdd).clamp(0.0, burstCapacity.toDouble());
       _lastRefill = now;

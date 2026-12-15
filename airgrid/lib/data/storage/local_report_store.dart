@@ -35,26 +35,55 @@ class SharedPrefsLocalReportStore implements LocalReportStore {
     return SharedPrefsLocalReportStore._(prefs);
   }
 
+  /// Holds a blob that could not be fully read, so the write in [add] cannot
+  /// destroy reports that are merely unreadable to this build.
+  static const _quarantineKey = 'airgrid_local_reports_corrupt';
+
+  /// Newest reports kept; older ones are dropped once this is exceeded.
+  static const int maxReports = 500;
+
   @override
   Future<void> add(LocalReport report) async {
-    final existing = await listAll();
-    existing.add(report);
+    final raw = _prefs.getString(_prefsKey);
+    final read = _decode(raw);
+    if (read.damaged &&
+        raw != null &&
+        _prefs.getString(_quarantineKey) == null) {
+      await _prefs.setString(_quarantineKey, raw);
+    }
+    final existing = [...read.reports, report];
+    if (existing.length > maxReports) {
+      existing.removeRange(0, existing.length - maxReports);
+    }
     final encoded = jsonEncode(existing.map((r) => r.toJson()).toList());
     await _prefs.setString(_prefsKey, encoded);
   }
 
   @override
   Future<List<LocalReport>> listAll() async {
-    final raw = _prefs.getString(_prefsKey);
-    if (raw == null) return [];
+    return _decode(_prefs.getString(_prefsKey)).reports;
+  }
+
+  /// Decodes entry by entry so one bad record loses only itself.
+  ({List<LocalReport> reports, bool damaged}) _decode(String? raw) {
+    if (raw == null) return (reports: <LocalReport>[], damaged: false);
+    final Object? decoded;
     try {
-      final list = jsonDecode(raw) as List<dynamic>;
-      return list
-          .map((e) => LocalReport.fromJson(e as Map<String, dynamic>))
-          .toList();
+      decoded = jsonDecode(raw);
     } catch (_) {
-      return [];
+      return (reports: <LocalReport>[], damaged: true);
     }
+    if (decoded is! List) return (reports: <LocalReport>[], damaged: true);
+    final reports = <LocalReport>[];
+    var damaged = false;
+    for (final e in decoded) {
+      try {
+        reports.add(LocalReport.fromJson(e as Map<String, dynamic>));
+      } catch (_) {
+        damaged = true;
+      }
+    }
+    return (reports: reports, damaged: damaged);
   }
 
   @override

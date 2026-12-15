@@ -112,7 +112,11 @@ class AirGridPacket {
       senderName: json['senderName'] as String,
       timestamp: json['timestamp'] as int,
       content: json['content'] as String,
-      seenByNodes: List<String>.from(json['seenByNodes'] as List),
+      // Defaulted like packetType and conversationType: a legacy packet that
+      // predates the field must still decode rather than be dropped.
+      seenByNodes: List<String>.from(
+        json['seenByNodes'] as List? ?? const <String>[],
+      ),
       hopLimit: json['hopLimit'] as int,
       packetType: json['packetType'] as String? ?? 'chat',
       senderPublicKey: json['senderPublicKey'] as String?,

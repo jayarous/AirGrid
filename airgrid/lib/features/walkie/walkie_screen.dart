@@ -107,6 +107,27 @@ class _WalkieScreenState extends ConsumerState<WalkieScreen>
 
   @override
   void dispose() {
+    // Leaving the screen mid-hold: the recorder is disposed below, but the
+    // controller's transmit flag lives on in app state, so re-entering would
+    // find walkie "busy" with a dead PTT until the peer dropped. Release it and
+    // discard the clip. Done on a microtask because provider state must not be
+    // changed while the widget tree is being torn down.
+    final abandonedHold = _activeHoldPath;
+    if (abandonedHold != null) {
+      _activeHoldPath = null;
+      try {
+        final controller = ref.read(chatControllerProvider.notifier);
+        scheduleMicrotask(() {
+          try {
+            controller.setWalkieTransmitting(isTransmitting: false);
+          } catch (_) {
+            // Scope already gone.
+          }
+        });
+      } catch (_) {
+        // Provider scopes may already be tearing down.
+      }
+    }
     // Publish offline only when private stay-online is not latched.
     try {
       final state = ref.read(chatControllerProvider);
@@ -133,7 +154,15 @@ class _WalkieScreenState extends ConsumerState<WalkieScreen>
     _ticker?.cancel();
     _statusClearTimer?.cancel();
     unawaited(_incomingPlayer?.dispose() ?? Future<void>.value());
-    unawaited(_recorder?.dispose() ?? Future<void>.value());
+    final recorder = _recorder;
+    unawaited(() async {
+      try {
+        await recorder?.dispose();
+      } catch (_) {
+        // Already stopped.
+      }
+      await _deleteRecordedFile(abandonedHold);
+    }());
     _speakerPulseController.dispose();
     super.dispose();
   }
@@ -778,6 +807,9 @@ class _WalkieScreenState extends ConsumerState<WalkieScreen>
     }
 
     final tempDir = await getTemporaryDirectory();
+    // Two awaits since the last check (permission, temp dir): the screen may be
+    // gone, and starting a disposed recorder throws out of the gesture handler.
+    if (!mounted) return;
     final filePath =
         '${tempDir.path}${Platform.pathSeparator}airgrid_walkie_${const Uuid().v4()}.m4a';
 
@@ -882,6 +914,28 @@ class _WalkieScreenState extends ConsumerState<WalkieScreen>
   }
 
   Future<void> _stopHoldAndSend() async {
+    // The walkie flags live in the app-scoped chat controller, not in this
+    // screen. Several exits below return early once the screen is unmounted,
+    // skipping their own cleanup, which would leave the flags latched and every
+    // later press answered with "Walkie is already busy". Capture the
+    // controller now (ref is unusable after dispose) and reset in `finally`.
+    final controller = ref.read(chatControllerProvider.notifier);
+    try {
+      await _stopHoldAndSendImpl();
+    } finally {
+      if (!mounted) {
+        try {
+          controller
+            ..setWalkieTransmitting(isTransmitting: false)
+            ..setWalkieSending(isSending: false);
+        } catch (_) {
+          // The provider scope itself may be tearing down.
+        }
+      }
+    }
+  }
+
+  Future<void> _stopHoldAndSendImpl() async {
     final current = ref.read(chatControllerProvider);
     if (_activeHoldPath == null || current.walkie.isSending) return;
     if (!current.walkie.isTransmitting) {
@@ -969,7 +1023,11 @@ class _WalkieScreenState extends ConsumerState<WalkieScreen>
       if (_isPublicMode) {
         // Broadcasting is free. What bounds it is the mesh's airtime budget,
         // which refuses below with a message naming the wait.
-        if (!mounted) return;
+        if (!mounted) {
+          // Nothing owns the recording yet; do not leave it in tmp.
+          await _deleteRecordedFile(recordedPath);
+          return;
+        }
         try {
           sendAttempted = true;
           await controller.sendPublicWalkieAudio(payload);
@@ -999,6 +1057,10 @@ class _WalkieScreenState extends ConsumerState<WalkieScreen>
       // Private walkie outside an active session requires Plus. This gate is
       // load-bearing: without it, free users could bypass the paywall by just
       // holding the button instead of inviting — see FeatureGates for details.
+      if (!mounted) {
+        await _deleteRecordedFile(recordedPath);
+        return;
+      }
       if (!await ensurePlus(
         context,
         ref,
@@ -1054,7 +1116,10 @@ class _WalkieScreenState extends ConsumerState<WalkieScreen>
           .firstWhere((c) => c?.nodeId == conv.peerNodeId, orElse: () => null);
       if (selectedContact != null && !(selectedContact.remoteWalkieAvailable)) {
         // Offer to navigate to chat instead of sending audio.
-        if (!mounted) return;
+        if (!mounted) {
+          await _deleteRecordedFile(recordedPath);
+          return;
+        }
         final choice = await showDialog<bool>(
           context: context,
           builder: (ctx) => AlertDialog(
