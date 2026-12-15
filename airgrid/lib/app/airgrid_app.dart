@@ -7,6 +7,8 @@ import 'package:airgrid/data/storage/local_identity_store.dart';
 import 'package:airgrid/domain/models/mesh_peer.dart';
 import 'package:airgrid/features/chat/chat_controller.dart';
 import 'package:airgrid/features/chat/conversation_target.dart';
+import 'package:airgrid/features/updates/update_providers.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -26,10 +28,21 @@ class _AirGridAppState extends ConsumerState<AirGridApp> {
   bool _inviteDialogOpen = false;
   bool _termsDialogOpen = false;
   bool _termsAcceptedThisSession = false;
+  final GlobalKey<ScaffoldMessengerState> _messengerKey =
+      GlobalKey<ScaffoldMessengerState>();
+  late final ValueListenable<bool> _updateReady;
+  bool _updatePromptShown = false;
 
   @override
   void initState() {
     super.initState();
+    _updateReady = ref.read(updateServiceProvider).updateReady
+      ..addListener(_onUpdateReadyChanged);
+    // A download that finished before the first frame would otherwise be
+    // missed, since addListener only reports changes.
+    WidgetsBinding.instance.addPostFrameCallback(
+      (_) => _onUpdateReadyChanged(),
+    );
     final foreground = ref.read(foregroundServiceProvider);
     _notificationTapSub = foreground.privateMessageNotificationTaps.listen(
       _openPrivateMessageNotification,
@@ -42,8 +55,29 @@ class _AirGridAppState extends ConsumerState<AirGridApp> {
 
   @override
   void dispose() {
+    _updateReady.removeListener(_onUpdateReadyChanged);
     unawaited(_notificationTapSub?.cancel());
     super.dispose();
+  }
+
+  /// A flexible update has finished downloading. Installing restarts the app,
+  /// which would drop the mesh mid-conversation, so ask rather than do it.
+  void _onUpdateReadyChanged() {
+    if (!mounted || !_updateReady.value || _updatePromptShown) return;
+    _updatePromptShown = true;
+    _messengerKey.currentState?.showSnackBar(
+      SnackBar(
+        content: const Text('An AirGrid update is ready.'),
+        duration: const Duration(minutes: 10),
+        behavior: SnackBarBehavior.floating,
+        action: SnackBarAction(
+          label: 'Restart',
+          onPressed: () => unawaited(
+            ref.read(updateServiceProvider).installDownloadedUpdate(),
+          ),
+        ),
+      ),
+    );
   }
 
   MeshPeer? _peerByNodeId(String? nodeId) {
@@ -179,6 +213,7 @@ class _AirGridAppState extends ConsumerState<AirGridApp> {
 
     return MaterialApp(
       navigatorKey: _navigatorKey,
+      scaffoldMessengerKey: _messengerKey,
       title: 'AirGrid',
       debugShowCheckedModeBanner: false,
       theme: ThemeData(

@@ -12,6 +12,7 @@ enum LogCategory {
   storage,
   crypto,
   billing,
+  update,
 }
 
 class AirGridLogger {
