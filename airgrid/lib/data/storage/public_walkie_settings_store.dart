@@ -1,3 +1,4 @@
+import 'package:airgrid/data/storage/prefs_write.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 /// Persists whether the user wants public walkie audio to keep playing while
@@ -30,8 +31,12 @@ class SharedPrefsPublicWalkieSettingsStore
 
   @override
   Future<void> setStayOnlineEnabled(bool enabled) async {
-    _cached = enabled;
-    await _prefs.setBool(_prefsKey, enabled);
+    final previous = _cached;
+    await applyThenPersist(
+      apply: () => _cached = enabled,
+      rollback: () => _cached = previous,
+      persist: () => _prefs.setBool(_prefsKey, enabled),
+    );
   }
 
   @override

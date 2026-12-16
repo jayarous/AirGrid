@@ -1,3 +1,4 @@
+import 'package:airgrid/data/storage/prefs_write.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 /// Persists chat list UI filter preferences.
@@ -46,8 +47,12 @@ class SharedPrefsChatListPreferencesStore implements ChatListPreferencesStore {
 
   @override
   Future<void> setShowOnlineOnly(bool enabled) async {
-    _showOnlineOnly = enabled;
-    await _prefs.setBool(_showOnlineOnlyKey, enabled);
+    final previous = _showOnlineOnly;
+    await applyThenPersist(
+      apply: () => _showOnlineOnly = enabled,
+      rollback: () => _showOnlineOnly = previous,
+      persist: () => _prefs.setBool(_showOnlineOnlyKey, enabled),
+    );
   }
 
   @override
@@ -55,8 +60,12 @@ class SharedPrefsChatListPreferencesStore implements ChatListPreferencesStore {
 
   @override
   Future<void> setShowClosedChats(bool enabled) async {
-    _showClosedChats = enabled;
-    await _prefs.setBool(_showClosedChatsKey, enabled);
+    final previous = _showClosedChats;
+    await applyThenPersist(
+      apply: () => _showClosedChats = enabled,
+      rollback: () => _showClosedChats = previous,
+      persist: () => _prefs.setBool(_showClosedChatsKey, enabled),
+    );
   }
 
   @override
@@ -64,8 +73,12 @@ class SharedPrefsChatListPreferencesStore implements ChatListPreferencesStore {
 
   @override
   Future<void> setShowFriendsOnly(bool enabled) async {
-    _showFriendsOnly = enabled;
-    await _prefs.setBool(_showFriendsOnlyKey, enabled);
+    final previous = _showFriendsOnly;
+    await applyThenPersist(
+      apply: () => _showFriendsOnly = enabled,
+      rollback: () => _showFriendsOnly = previous,
+      persist: () => _prefs.setBool(_showFriendsOnlyKey, enabled),
+    );
   }
 
   @override

@@ -1,3 +1,4 @@
+import 'package:airgrid/data/storage/prefs_write.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 /// Persists battery behavior for mesh scanning.
@@ -31,8 +32,12 @@ class SharedPrefsBatterySettingsStore implements BatterySettingsStore {
 
   @override
   Future<void> setBatteryOptimizationEnabled(bool enabled) async {
-    _cached = enabled;
-    await _prefs.setBool(_prefsKey, enabled);
+    final previous = _cached;
+    await applyThenPersist(
+      apply: () => _cached = enabled,
+      rollback: () => _cached = previous,
+      persist: () => _prefs.setBool(_prefsKey, enabled),
+    );
   }
 
   @override

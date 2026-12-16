@@ -33,6 +33,11 @@ class _NearbyScreenState extends ConsumerState<NearbyScreen> {
     final state = ref.watch(chatControllerProvider);
     final cs = Theme.of(context).colorScheme;
     final nearbyBlocked = !state.playServicesAvailable;
+    // Forget a selection whose peer has since disconnected.
+    final selectedEndpointId =
+        state.peers.any((p) => p.endpointId == _selectedEndpointId)
+        ? _selectedEndpointId
+        : null;
 
     return Scaffold(
       appBar: AppBar(
@@ -84,7 +89,7 @@ class _NearbyScreenState extends ConsumerState<NearbyScreen> {
               peers: state.peers,
               localLocation: state.localLocation,
               peerLocations: state.peerLocations,
-              selectedEndpointId: _selectedEndpointId,
+              selectedEndpointId: selectedEndpointId,
               onPeerSelected: (peer) {
                 setState(() {
                   _selectedEndpointId = peer.endpointId;
@@ -289,21 +294,28 @@ void _showReportUserDialog(
             child: const Text('Cancel'),
           ),
           FilledButton(
-            onPressed: () {
+            onPressed: () async {
+              final notes = notesController.text.trim();
               Navigator.pop(ctx);
-              ref
-                  .read(chatControllerProvider.notifier)
-                  .reportUser(
-                    reportedNodeId: reportedNodeId,
-                    reportedDisplayName: reportedDisplayName,
-                    reason: selectedReason,
-                    notes: notesController.text.trim().isEmpty
-                        ? null
-                        : notesController.text.trim(),
-                  );
+              // Say "submitted" only once the report is actually stored.
+              String message;
+              try {
+                await ref
+                    .read(chatControllerProvider.notifier)
+                    .reportUser(
+                      reportedNodeId: reportedNodeId,
+                      reportedDisplayName: reportedDisplayName,
+                      reason: selectedReason,
+                      notes: notes.isEmpty ? null : notes,
+                    );
+                message = 'Report submitted';
+              } catch (_) {
+                message = 'Could not save the report. Please try again.';
+              }
+              if (!context.mounted) return;
               ScaffoldMessenger.of(
                 context,
-              ).showSnackBar(const SnackBar(content: Text('Report submitted')));
+              ).showSnackBar(SnackBar(content: Text(message)));
             },
             child: const Text('Submit'),
           ),
@@ -384,6 +396,8 @@ class _NearbyRadarState extends State<_NearbyRadar> {
     super.initState();
     SharedPreferences.getInstance().then((p) {
       _prefs = p;
+      // The screen can be closed before prefs load.
+      if (!mounted) return;
       setState(() {
         _alpha = readNearbySmoothingAlpha(p);
       });
@@ -734,6 +748,7 @@ class _CompassPreferenceTileState extends State<_CompassPreferenceTile> {
     super.initState();
     SharedPreferences.getInstance().then((p) {
       _prefs = p;
+      if (!mounted) return;
       setState(() {
         _useDevice = p.getBool(nearbyUseDeviceCompassPrefKey) ?? true;
       });

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:airgrid/data/storage/prefs_write.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 enum RiderMicMode { alwaysOpen, voiceActivated }
@@ -108,8 +109,12 @@ class SharedPrefsRiderModeSettingsStore implements RiderModeSettingsStore {
 
   @override
   Future<void> save(RiderModeSettings settings) async {
-    _current = settings;
-    await _prefs.setString(_prefsKey, jsonEncode(settings.toJson()));
+    final previous = _current;
+    await applyThenPersist(
+      apply: () => _current = settings,
+      rollback: () => _current = previous,
+      persist: () => _prefs.setString(_prefsKey, jsonEncode(settings.toJson())),
+    );
     _controller.add(_current);
   }
 }

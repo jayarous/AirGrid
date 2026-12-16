@@ -1,3 +1,4 @@
+import 'package:airgrid/data/storage/prefs_write.dart';
 import 'package:airgrid/domain/models/privacy_mode.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -45,8 +46,12 @@ class SharedPrefsPrivacySettingsStore implements PrivacySettingsStore {
 
   @override
   Future<void> setPrivacyMode(PrivacyMode mode) async {
-    _cached = mode;
-    await _prefs.setString(_prefsKey, mode.name);
+    final previous = _cached;
+    await applyThenPersist(
+      apply: () => _cached = mode,
+      rollback: () => _cached = previous,
+      persist: () => _prefs.setString(_prefsKey, mode.name),
+    );
   }
 
   @override

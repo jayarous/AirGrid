@@ -158,6 +158,9 @@ class ChatController extends Notifier<ChatState> {
   bool _isStarting = false;
   bool _isStopping = false;
   bool _isDisposed = false;
+
+  /// Bumped by every location start and stop; see [startLocationSharing].
+  int _locationGeneration = 0;
   int _foregroundCriticalActions = 0;
   bool _batterySettingLoaded = false;
   bool _publicWalkieSettingLoaded = false;
@@ -984,39 +987,61 @@ class ChatController extends Notifier<ChatState> {
       return;
     }
 
+    // Every start and stop takes a new generation. Start awaits several times
+    // below; if stop (or a second start) runs in one of those gaps, this call
+    // is stale and must not re-subscribe — that would leave a position stream
+    // running while the UI says sharing is off.
+    final generation = ++_locationGeneration;
+    bool isStale() => _isDisposed || generation != _locationGeneration;
+
     state = state.copyWith(
       isLocationSharing: true,
       locationStatus: 'Eco location sharing on',
     );
 
-    _lastLocationPublishAt = null;
-    final current = await Geolocator.getCurrentPosition(
-      locationSettings: const LocationSettings(
-        accuracy: _locationAccuracy,
-        distanceFilter: _locationUpdateDistanceFilterMeters,
-      ),
-    );
-    await _publishPosition(current, force: true);
+    try {
+      _lastLocationPublishAt = null;
+      final current = await Geolocator.getCurrentPosition(
+        locationSettings: const LocationSettings(
+          accuracy: _locationAccuracy,
+          distanceFilter: _locationUpdateDistanceFilterMeters,
+        ),
+      );
+      if (isStale()) return;
+      await _publishPosition(current, force: true);
+      if (isStale()) return;
 
-    await _positionSub?.cancel();
-    _positionSub =
-        Geolocator.getPositionStream(
-          locationSettings: const LocationSettings(
-            accuracy: _locationAccuracy,
-            distanceFilter: _locationUpdateDistanceFilterMeters,
-          ),
-        ).listen(
-          (position) => unawaited(_publishPosition(position)),
-          onError: (_) {
-            state = state.copyWith(
-              isLocationSharing: false,
-              locationStatus: 'Location updates stopped.',
-            );
-          },
-        );
+      await _positionSub?.cancel();
+      if (isStale()) return;
+      _positionSub =
+          Geolocator.getPositionStream(
+            locationSettings: const LocationSettings(
+              accuracy: _locationAccuracy,
+              distanceFilter: _locationUpdateDistanceFilterMeters,
+            ),
+          ).listen(
+            (position) => unawaited(_publishPosition(position)),
+            onError: (_) {
+              if (_isDisposed || generation != _locationGeneration) return;
+              state = state.copyWith(
+                isLocationSharing: false,
+                locationStatus: 'Location updates stopped.',
+              );
+            },
+          );
+    } catch (_) {
+      // Could not get a first fix. Do not leave the switch on with no stream
+      // behind it.
+      if (isStale()) return;
+      state = state.copyWith(
+        isLocationSharing: false,
+        locationStatus: 'Could not get your location.',
+      );
+    }
   }
 
   Future<void> stopLocationSharing() async {
+    _locationGeneration++;
     await _positionSub?.cancel();
     _positionSub = null;
     _lastLocationPublishAt = null;
