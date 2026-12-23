@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    Android 12+ (API 31): keep every app file out of cloud backup and out of
+    device-to-device transfer. android:allowBackup="false" covers Android 11 and
+    below, but on 12+ some phones still allow device-to-device transfer with it
+    set, so both sections are spelled out here.
+
+    The privacy policy says messages stay on this device. A copied identity
+    would not work anyway: its key is locked to this phone's keystore.
+-->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="root" path="." />
+        <exclude domain="file" path="." />
+        <exclude domain="database" path="." />
+        <exclude domain="sharedpref" path="." />
+        <exclude domain="external" path="." />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="root" path="." />
+        <exclude domain="file" path="." />
+        <exclude domain="database" path="." />
+        <exclude domain="sharedpref" path="." />
+        <exclude domain="external" path="." />
+    </device-transfer>
+</data-extraction-rules>
