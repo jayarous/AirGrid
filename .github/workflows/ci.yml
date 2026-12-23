@@ -18,6 +18,10 @@ jobs:
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
+          # Pinned: dart format output changes between Flutter releases, so an
+          # unpinned version fails the format check on code that is clean
+          # locally. Bump this together with the local Flutter upgrade.
+          flutter-version: '3.44.9'
           cache: true
 
       - name: Install dependencies

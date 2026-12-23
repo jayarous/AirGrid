@@ -50,11 +50,7 @@ AudioAttachmentPayload _clip({required int? durationMs}) =>
 
 /// Matches the airtime refusal specifically, not the packet-rate one.
 final _airtimeRefusal = throwsA(
-  isA<StateError>().having(
-    (e) => e.message,
-    'message',
-    contains('airtime'),
-  ),
+  isA<StateError>().having((e) => e.message, 'message', contains('airtime')),
 );
 
 void main() {
@@ -106,16 +102,20 @@ void main() {
         await mesh.sendPublicAudio(_clip(durationMs: 3000));
       }
       // 2s left, clip costs 3s.
-      expect(() => mesh.sendPublicAudio(_clip(durationMs: 3000)),
-          _airtimeRefusal);
+      expect(
+        () => mesh.sendPublicAudio(_clip(durationMs: 3000)),
+        _airtimeRefusal,
+      );
     });
 
     test('waiting restores capacity in proportion to the wait', () async {
       for (var i = 0; i < 6; i++) {
         await mesh.sendPublicAudio(_clip(durationMs: 3000));
       }
-      expect(() => mesh.sendPublicAudio(_clip(durationMs: 3000)),
-          _airtimeRefusal);
+      expect(
+        () => mesh.sendPublicAudio(_clip(durationMs: 3000)),
+        _airtimeRefusal,
+      );
 
       // 2s remaining + 0.2/s for 5s = 3s exactly.
       now = now.add(const Duration(seconds: 5));
@@ -127,8 +127,10 @@ void main() {
         _clip(durationMs: AirGridConstants.kWalkieMaxDuration.inMilliseconds),
       );
       // 20 - 15 = 5s left, so a 6s clip cannot follow.
-      expect(() => mesh.sendPublicAudio(_clip(durationMs: 6000)),
-          _airtimeRefusal);
+      expect(
+        () => mesh.sendPublicAudio(_clip(durationMs: 6000)),
+        _airtimeRefusal,
+      );
     });
 
     test('a clip with no stated duration is charged the maximum', () async {
@@ -136,8 +138,10 @@ void main() {
       // and the 6s clip below would sail through.
       await mesh.sendPublicAudio(_clip(durationMs: null));
 
-      expect(() => mesh.sendPublicAudio(_clip(durationMs: 6000)),
-          _airtimeRefusal);
+      expect(
+        () => mesh.sendPublicAudio(_clip(durationMs: 6000)),
+        _airtimeRefusal,
+      );
     });
 
     test('very short clips are charged the floor, not their length', () async {
@@ -150,14 +154,14 @@ void main() {
       // cheap.
       for (var i = 0; i < 8; i++) {
         await mesh.sendPublicAudio(
-          _clip(
-            durationMs: AirGridConstants.kWalkieMinDuration.inMilliseconds,
-          ),
+          _clip(durationMs: AirGridConstants.kWalkieMinDuration.inMilliseconds),
         );
       }
 
-      expect(() => mesh.sendPublicAudio(_clip(durationMs: 5000)),
-          _airtimeRefusal);
+      expect(
+        () => mesh.sendPublicAudio(_clip(durationMs: 5000)),
+        _airtimeRefusal,
+      );
     });
 
     test('the refusal names a wait the caller can act on', () async {
