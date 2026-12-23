@@ -852,7 +852,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen>
                       ),
                       const SizedBox(height: 4),
                       Text(
-                        'Latest update: version 1.0.15 keeps the mesh running after a ride, releases the walkie mic on disconnect, and ties private messages to each contact\'s key.',
+                        'Latest update: version 1.0.16 marks undelivered messages as failed, fixes stuck walkie and purchase screens, and keeps your messages out of phone backups.',
                         textAlign: TextAlign.center,
                         style: Theme.of(
                           context,

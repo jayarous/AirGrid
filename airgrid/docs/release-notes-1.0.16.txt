@@ -1,0 +1,7 @@
+- Messages that can't be delivered now show as failed instead of sent.
+- Rides no longer stop the mesh or drop when you switch apps.
+- The walkie mic turns off when the other person disconnects.
+- Private messages are tied to each contact's key. Ask contacts to update too.
+- Fixes stuck walkie and purchase screens, and damaged contact lists.
+- Your messages are kept out of phone backups.
+- AirGrid tells you when an update is ready.
