@@ -1,0 +1,7 @@
+- Private messages now wait up to 24 hours for a contact who is out of range, and show as waiting until they send.
+- Messages that can't be delivered now show as not delivered.
+- Rides no longer stop the mesh or drop when you switch apps.
+- The walkie mic turns off when the other person disconnects.
+- Private messages are tied to each contact's key. Ask contacts to update too.
+- Fixes stuck walkie and purchase screens.
+- Your messages are kept out of phone backups.

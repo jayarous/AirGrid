@@ -852,7 +852,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen>
                       ),
                       const SizedBox(height: 4),
                       Text(
-                        'Latest update: version 1.0.16 marks undelivered messages as failed, fixes stuck walkie and purchase screens, and keeps your messages out of phone backups.',
+                        'Latest update: version 1.0.17 holds private messages for up to 24 hours when a contact is out of range, shows when one was not delivered, and keeps your messages out of phone backups.',
                         textAlign: TextAlign.center,
                         style: Theme.of(
                           context,
