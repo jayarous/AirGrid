@@ -14,8 +14,17 @@ typedef SendEncryptedControlPacket =
 typedef SendPlainControlPacket =
     Future<void> Function(AirGridPacket packet, String targetEndpointId);
 typedef ResolveReceiptAlias = String Function(String receiptMessageId);
+
+/// Reports a receipt. [fromNodeId] is the node that sent it, and
+/// [authenticated] whether encryption proved that; a plaintext receipt can be
+/// forged by anyone who has seen the message id.
 typedef EmitStatusUpdate =
-    void Function(String messageId, DeliveryStatus status);
+    void Function(
+      String messageId,
+      DeliveryStatus status, {
+      required String fromNodeId,
+      required bool authenticated,
+    });
 typedef AllowReadReceiptBatch = bool Function(String peerNodeId);
 typedef ReadReceiptRetryAfter = Duration Function(String peerNodeId);
 
@@ -148,7 +157,12 @@ class PrivateReceiptController {
     final status = packet.packetType == 'read_receipt'
         ? DeliveryStatus.read
         : DeliveryStatus.delivered;
-    _emitStatusUpdate(canonicalMessageId, status);
+    _emitStatusUpdate(
+      canonicalMessageId,
+      status,
+      fromNodeId: packet.senderNodeId,
+      authenticated: packet.encryptionVersion != null,
+    );
     AirGridLogger.log(
       LogCategory.routing,
       'Receipt ${packet.packetType} for $canonicalMessageId '

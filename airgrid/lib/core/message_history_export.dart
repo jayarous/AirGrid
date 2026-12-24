@@ -168,6 +168,7 @@ String? _status(AirGridMessage message) {
   if (!message.isLocal || message.conversationType != 'private') return null;
   return switch (message.deliveryStatus) {
     DeliveryStatus.pending => 'not sent yet',
+    DeliveryStatus.queued => 'waiting to deliver',
     DeliveryStatus.sent => null,
     DeliveryStatus.delivered => 'delivered',
     DeliveryStatus.read => 'read',

@@ -366,9 +366,16 @@ Private routing:
 - Direct private messages are sent only to the target endpoint.
 - Encrypted private packets not addressed to this node may be relayed.
 - Plaintext private packets not addressed to this node are dropped.
-- Store-and-forward spool entries are keyed by recipient node ID and expire
-  quickly.
-- Spooled packets flush only when the recipient is identified as a direct peer.
+- A user's own private messages wait up to 24 hours for an unreachable
+  recipient. They are kept encrypted on disk, so they survive a restart, and
+  show as "Waiting" until they leave the phone.
+- A waiting message is offered once to each neighbour to pass on, but stays
+  queued until it reaches the recipient directly, the recipient's encrypted
+  receipt arrives, or it expires and shows as "Not delivered".
+- Packets relayed for others, receipts and live walkie traffic are held for only
+  15 seconds.
+- Waiting messages are cancelled when chats are cleared or the recipient is
+  blocked.
 
 ## Validation And Rate Limiting
 
@@ -481,7 +488,9 @@ When changing mesh behavior, confirm:
 - iOS is not supported.
 - Encrypted private messaging depends on peers learning each other's public keys
   through key announcements.
-- Store-and-forward spool entries are intentionally short-lived and bounded.
+- A waiting message reaches an out-of-range contact only once the two phones
+  meet, or through a neighbour who meets them within seconds of receiving it.
+  Phones do not carry other people's messages for long.
 
 ## Future Work
 

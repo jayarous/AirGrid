@@ -12,6 +12,7 @@ import 'package:airgrid/core/rate_limiter.dart';
 import 'package:airgrid/core/validation.dart';
 import 'package:airgrid/data/storage/known_contact_store.dart';
 import 'package:airgrid/data/storage/local_identity_store.dart';
+import 'package:airgrid/data/storage/outbox_store.dart';
 import 'package:airgrid/data/storage/privacy_settings_store.dart';
 import 'package:airgrid/data/transport/packet_fragmenter.dart';
 import 'package:airgrid/data/transport/transport_codec.dart';
@@ -51,18 +52,40 @@ class _KeyAnnounceProfileMeta {
 /// A single packet held in the store-and-forward spool.
 class _SpoolEntry {
   final AirGridPacket packet;
-  final DateTime _spooledAt;
+  final DateTime queuedAt;
+  final Duration ttl;
+
+  /// Encoded size, counted against [AirGridConstants.kOutboxMaxBytes].
+  final int byteLength;
 
   /// The message id the UI tracks delivery status under, when this packet is a
-  /// user message. Null for control packets, which have no status to report.
-  /// Needed so an entry that expires undelivered can be reported as failed.
+  /// user message. Null for control packets and packets relayed for others,
+  /// which have no status to report.
   final String? statusMessageId;
 
-  _SpoolEntry(this.packet, {DateTime Function()? clock, this.statusMessageId})
-    : _spooledAt = (clock ?? DateTime.now)();
+  /// Whether this is one of the user's own messages: held for
+  /// [AirGridConstants.kOutboxTtl] and kept on disk across restarts.
+  final bool isOutbox;
 
-  bool isExpired(Duration ttl, {DateTime Function()? clock}) =>
-      (clock ?? DateTime.now)().difference(_spooledAt) > ttl;
+  /// The recipient key the content was encrypted with. If the recipient's key
+  /// has changed since, they can no longer read this packet.
+  final String? recipientKeyBase64;
+
+  /// Neighbours already given a copy to pass on, by node id (or endpoint id
+  /// when the node id is unknown), so each gets it only once.
+  final Set<String> offeredTo = {};
+
+  _SpoolEntry(
+    this.packet, {
+    required this.queuedAt,
+    required this.ttl,
+    required this.byteLength,
+    this.statusMessageId,
+    this.isOutbox = false,
+    this.recipientKeyBase64,
+  });
+
+  bool isExpired(DateTime now) => now.difference(queuedAt) > ttl;
 }
 
 /// Result of a [AirGridMeshService.sendPrivateMessage] call.
@@ -72,6 +95,10 @@ enum PrivateSendResult {
 
   /// Message sent as plaintext (allowPlaintextFallback was true).
   sentPlaintext,
+
+  /// Recipient out of range: the encrypted message is held on this device and
+  /// goes out when they are reachable. [DeliveryStatus.queued] in the UI.
+  queued,
 
   /// Encryption is unavailable for this peer; caller should confirm plaintext.
   needsPlaintextConfirmation,
@@ -87,7 +114,12 @@ enum PrivateSendResult {
   notTrusted,
 
   /// Transport or encoding error.
-  failed,
+  failed;
+
+  /// Whether the message was sent or is being held for delivery, so the caller
+  /// has nothing left to do.
+  bool get isAccepted =>
+      this == sentEncrypted || this == sentPlaintext || this == queued;
 }
 
 /// Thrown when a packet cannot be serialised because it exceeds
@@ -128,6 +160,19 @@ typedef _PacketHeader = ({String messageId, int timestamp});
 /// Outcome of decrypting an inbound private packet. [dropped] means the
 /// packet must not be shown, acknowledged or relayed.
 typedef _InboundDecrypt = ({String? plaintext, bool dropped});
+
+/// What to do with an encrypted user message whose recipient is unreachable.
+enum _OnUnreachable {
+  /// Report failure straight away.
+  fail,
+
+  /// Hold it for [AirGridConstants.kSpoolTtlSeconds]: enough to ride out a
+  /// dropped link, too short for a walkie clip to play long after the fact.
+  holdBriefly,
+
+  /// Hold it in the outbox for [AirGridConstants.kOutboxTtl].
+  queue,
+}
 
 class AirGridMeshService {
   final TransportService _transport;
@@ -173,11 +218,26 @@ class AirGridMeshService {
   /// Store-and-forward spool: encrypted private packets waiting for a
   /// recipient that is not yet reachable.
   ///
-  /// Keyed by [recipientNodeId]. Entries are delivered (and removed) when
-  /// the recipient is discovered via a direct key_announce.
-  /// Bounded by [AirGridConstants.kSpoolMaxEntries] and
-  /// [AirGridConstants.kSpoolTtlSeconds].
+  /// Keyed by [recipientNodeId]. An entry leaves when it is handed to the
+  /// recipient directly, when the recipient's receipt arrives, or when it
+  /// expires. Giving a copy to some other neighbour does not count: they may
+  /// never meet the recipient.
+  ///
+  /// The user's own messages and everyone else's packets have separate limits
+  /// (`kOutbox*` and `kSpool*` in [AirGridConstants]), so relaying for a crowd
+  /// cannot crowd out the user's own messages.
   final _spool = <String, List<_SpoolEntry>>{};
+
+  /// Keeps the user's own waiting messages across restarts.
+  final OutboxStore _outboxStore;
+
+  /// Set by the first [restoreOutbox] call; later calls share it.
+  Future<void>? _outboxRestore;
+
+  /// Final status of messages that recently left the outbox, for a UI that was
+  /// not listening at the time. See [outboxStatusOf].
+  final _outboxOutcomes =
+      <String, ({DeliveryStatus status, String recipientNodeId})>{};
 
   /// Currently connected peers, keyed by endpointId.
   final Map<String, MeshPeer> _peers = {};
@@ -275,7 +335,9 @@ class AirGridMeshService {
     DateTime Function()? spoolClock,
     KnownContactStore? contactStore,
     PrivacySettingsStore? privacyStore,
+    OutboxStore? outboxStore,
   }) : _jitterOverrideMs = jitterOverrideMs,
+       _outboxStore = outboxStore ?? InMemoryOutboxStore(),
        _spoolClock = spoolClock ?? DateTime.now,
        _mediaCache = mediaCache ?? EphemeralMediaCache() {
     _contactStore = contactStore ?? InMemoryKnownContactStore();
@@ -352,9 +414,7 @@ class AirGridMeshService {
       },
       resolveReceiptAlias: (receiptMessageId) =>
           _receiptMessageAliases[receiptMessageId] ?? receiptMessageId,
-      emitStatusUpdate: (messageId, status) {
-        _statusController.add((messageId: messageId, status: status));
-      },
+      emitStatusUpdate: _onReceipt,
       allowReadReceiptBatch: _receiptBatchLimiters.allow,
       readReceiptRetryAfter: _receiptBatchLimiters.retryAfter,
     );
@@ -1025,15 +1085,14 @@ class AirGridMeshService {
   /// Encrypted packets go to every connected endpoint for crowd relay —
   /// relays cannot read them — while plaintext goes only to the peer.
   ///
-  /// [spoolOnFailure] controls what happens when the transport fails: media
-  /// sends retry via other endpoints and then spool for deferred relay, while
-  /// text sends simply report failure.
+  /// [onUnreachable] says what to do with an encrypted packet when the transport
+  /// fails. Plaintext is never held: another phone could read it.
   Future<PrivateSendResult> _dispatchToPeer({
     required AirGridPacket packet,
     required MeshPeer peer,
     required bool encrypted,
     required String statusMessageId,
-    bool spoolOnFailure = false,
+    required _OnUnreachable onUnreachable,
     void Function(double progress)? onProgress,
   }) async {
     final targets = encrypted
@@ -1059,86 +1118,85 @@ class AirGridMeshService {
       _emitStatus(statusMessageId, DeliveryStatus.failed);
       return PrivateSendResult.failed;
     } catch (_) {
-      if (!encrypted || !spoolOnFailure) {
+      if (!encrypted || onUnreachable == _OnUnreachable.fail) {
         _emitStatus(statusMessageId, DeliveryStatus.failed);
         return PrivateSendResult.failed;
       }
-
-      final fallbackTargets = _transport.connectedEndpoints
-          .where((id) => id != peer.endpointId)
-          .toList();
-      if (fallbackTargets.isNotEmpty) {
-        try {
-          await _sendPacketFragments(
-            packet,
-            fallbackTargets,
-            onProgress: onProgress,
-          );
-          _emitStatus(statusMessageId, DeliveryStatus.sent);
-          return PrivateSendResult.sentEncrypted;
-        } on PacketTooLargeException {
-          _emitStatus(statusMessageId, DeliveryStatus.failed);
-          return PrivateSendResult.failed;
-        } catch (_) {
-          // Fall through to the spool for deferred relay.
-        }
-      }
-
-      if (!_spoolPacket(packet, statusMessageId: statusMessageId)) {
-        _emitStatus(statusMessageId, DeliveryStatus.failed);
-        return PrivateSendResult.failed;
-      }
-      _emitStatus(statusMessageId, DeliveryStatus.sent);
-      return PrivateSendResult.sentEncrypted;
+      return _queueForRecipient(
+        packet,
+        statusMessageId: statusMessageId,
+        isOutbox: onUnreachable == _OnUnreachable.queue,
+      );
     }
   }
 
   /// Sends [packet] to a known contact that may not be directly connected.
   ///
-  /// Priority: direct endpoint, then broadcast for crowd relay, then spool.
+  /// Goes straight to the contact when they are connected. Otherwise it is
+  /// queued, and every neighbour gets a copy to pass on.
   Future<PrivateSendResult> _dispatchToContact({
     required AirGridPacket packet,
     required KnownContact contact,
     required String statusMessageId,
+    _OnUnreachable onUnreachable = _OnUnreachable.queue,
     void Function(double progress)? onProgress,
   }) async {
-    final directEndpoint = _endpointToNodeId.entries
-        .where((e) => e.value == contact.nodeId)
-        .map((e) => e.key)
-        .firstOrNull;
-
-    final targets = directEndpoint != null
-        ? [directEndpoint]
-        : _transport.connectedEndpoints.toList();
-
-    if (targets.isEmpty) {
-      if (!_spoolPacket(packet, statusMessageId: statusMessageId)) {
+    final direct = _connectedEndpointsFor(contact.nodeId);
+    if (direct.isNotEmpty) {
+      try {
+        await _sendPacketFragments(packet, [
+          direct.first,
+        ], onProgress: onProgress);
+        AirGridLogger.log(
+          LogCategory.routing,
+          'Sent private ${packet.messageId} to contact ${contact.nodeId}',
+        );
+        _emitStatus(statusMessageId, DeliveryStatus.sent);
+        return PrivateSendResult.sentEncrypted;
+      } on PacketTooLargeException {
         _emitStatus(statusMessageId, DeliveryStatus.failed);
         return PrivateSendResult.failed;
+      } catch (_) {
+        // The link dropped under us; hold the message like any other.
       }
-      _emitStatus(statusMessageId, DeliveryStatus.sent);
-      return PrivateSendResult.sentEncrypted;
     }
+    return _queueForRecipient(
+      packet,
+      statusMessageId: statusMessageId,
+      isOutbox: onUnreachable == _OnUnreachable.queue,
+    );
+  }
 
-    try {
-      await _sendPacketFragments(packet, targets, onProgress: onProgress);
-      AirGridLogger.log(
-        LogCategory.routing,
-        'Sent private ${packet.messageId} to contact ${contact.nodeId}'
-        '${directEndpoint != null ? " [direct]" : " [relay broadcast]"}',
-      );
-      _emitStatus(statusMessageId, DeliveryStatus.sent);
-      return PrivateSendResult.sentEncrypted;
-    } catch (_) {
+  /// Holds a user message for its recipient and offers it to the neighbours.
+  Future<PrivateSendResult> _queueForRecipient(
+    AirGridPacket packet, {
+    required String statusMessageId,
+    required bool isOutbox,
+  }) async {
+    final entry = _spoolPacket(
+      packet,
+      statusMessageId: statusMessageId,
+      isOutbox: isOutbox,
+    );
+    if (entry == null) {
       _emitStatus(statusMessageId, DeliveryStatus.failed);
       return PrivateSendResult.failed;
     }
+    _emitStatus(statusMessageId, DeliveryStatus.queued);
+    await _offerToNeighbours(entry);
+    return PrivateSendResult.queued;
   }
 
+  /// Sends a private text message to a directly connected [peer].
+  ///
+  /// With [queueIfUnreachable], an encrypted message whose link has just
+  /// dropped waits for the peer to come back instead of failing. Leave it off
+  /// for anything that is only meaningful right now, such as walkie invites.
   Future<PrivateSendResult> sendPrivateMessage(
     MeshPeer peer,
     String content, {
     bool allowPlaintextFallback = false,
+    bool queueIfUnreachable = false,
   }) async {
     // Validate content at API boundary
     final validation = MessageContentValidator.validateLocal(content);
@@ -1193,6 +1251,9 @@ class AirGridMeshService {
       peer: peer,
       encrypted: enc.encrypted,
       statusMessageId: packet.messageId,
+      onUnreachable: queueIfUnreachable
+          ? _OnUnreachable.queue
+          : _OnUnreachable.fail,
     );
   }
 
@@ -1403,7 +1464,7 @@ class AirGridMeshService {
       peer: peer,
       encrypted: enc.encrypted,
       statusMessageId: messageId ?? packet.messageId,
-      spoolOnFailure: true,
+      onUnreachable: _OnUnreachable.queue,
     );
   }
 
@@ -1537,7 +1598,9 @@ class AirGridMeshService {
       peer: peer,
       encrypted: enc.encrypted,
       statusMessageId: messageId ?? packet.messageId,
-      spoolOnFailure: true,
+      onUnreachable: audio.source == AudioAttachmentPayload.sourceWalkie
+          ? _OnUnreachable.holdBriefly
+          : _OnUnreachable.queue,
     );
   }
 
@@ -1603,6 +1666,9 @@ class AirGridMeshService {
       packet: packet,
       contact: contact,
       statusMessageId: messageId ?? packet.messageId,
+      onUnreachable: audio.source == AudioAttachmentPayload.sourceWalkie
+          ? _OnUnreachable.holdBriefly
+          : _OnUnreachable.queue,
     );
   }
 
@@ -1668,7 +1734,7 @@ class AirGridMeshService {
       peer: peer,
       encrypted: enc.encrypted,
       statusMessageId: messageId ?? packet.messageId,
-      spoolOnFailure: true,
+      onUnreachable: _OnUnreachable.queue,
       onProgress: onProgress,
     );
   }
@@ -2689,54 +2755,70 @@ class AirGridMeshService {
 
   /// Adds [packet] to the store-and-forward spool for later delivery.
   ///
-  /// Enforces [AirGridConstants.kSpoolMaxEntries] capacity and prunes any
-  /// expired entries before inserting.
-  /// Returns true when the packet was accepted into the spool.
-  ///
-  /// Returns false for packets that can never be delivered — currently only
-  /// packets too large to encode. Callers that report delivery status must
-  /// not claim success when this returns false.
-  bool _spoolPacket(AirGridPacket packet, {String? statusMessageId}) {
+  /// Returns null when it was refused: the spool is full, or the packet is too
+  /// large to ever be encoded. Callers that report delivery status must not
+  /// claim the message is waiting in that case.
+  _SpoolEntry? _spoolPacket(
+    AirGridPacket packet, {
+    String? statusMessageId,
+    bool isOutbox = false,
+  }) {
     final rid = packet.recipientNodeId!;
-    final ttl = const Duration(seconds: AirGridConstants.kSpoolTtlSeconds);
 
     // Backstop: never admit a packet the codec will reject. Spooling one
     // guarantees a retry loop that can never drain, because every flush
     // re-encodes and re-throws.
-    if (!_isEncodable(packet)) {
+    final encoded = _tryEncode(packet);
+    if (encoded == null) {
       AirGridLogger.log(
         LogCategory.routing,
         '${packet.messageId} not spooled: exceeds kMaxPacketBytes',
       );
-      return false;
+      return null;
     }
 
-    // Prune expired entries across all recipients before inserting.
-    for (final entries in _spool.values) {
-      _dropExpired(entries, ttl);
+    _dropExpired();
+    if (statusMessageId != null) {
+      // A photo re-sent while its first copy is still waiting replaces it.
+      for (final entry in _spoolEntries.toList()) {
+        if (entry.statusMessageId == statusMessageId) _removeEntry(entry);
+      }
     }
-    _spool.removeWhere((_, entries) => entries.isEmpty);
 
-    // Enforce total capacity.
-    final total = _spool.values.fold(0, (sum, list) => sum + list.length);
-    if (total >= AirGridConstants.kSpoolMaxEntries) {
+    final entry = _SpoolEntry(
+      packet,
+      queuedAt: _spoolClock(),
+      ttl: isOutbox
+          ? AirGridConstants.kOutboxTtl
+          : const Duration(seconds: AirGridConstants.kSpoolTtlSeconds),
+      byteLength: encoded.length,
+      statusMessageId: statusMessageId,
+      isOutbox: isOutbox,
+      recipientKeyBase64: isOutbox ? _pinnedKeyFor(rid) : null,
+    );
+    if (!_hasRoomFor(entry)) {
       AirGridLogger.log(
         LogCategory.routing,
-        '${packet.messageId} dropped: spool at capacity '
-        '(${AirGridConstants.kSpoolMaxEntries})',
+        '${packet.messageId} dropped: ${isOutbox ? "outbox" : "spool"} full',
       );
-      return false;
+      return null;
     }
 
-    _spool
-        .putIfAbsent(rid, () => [])
-        .add(
-          _SpoolEntry(
-            packet,
-            clock: _spoolClock,
-            statusMessageId: statusMessageId,
+    _spool.putIfAbsent(rid, () => []).add(entry);
+    if (isOutbox) {
+      _outboxOutcomes.remove(statusMessageId);
+      _persist(
+        _outboxStore.save(
+          StoredOutboxEntry(
+            packetId: packet.messageId,
+            statusMessageId: statusMessageId ?? packet.messageId,
+            queuedAt: entry.queuedAt,
+            packetBytes: encoded,
+            recipientKeyBase64: entry.recipientKeyBase64,
           ),
-        );
+        ),
+      );
+    }
     AirGridLogger.log(
       LogCategory.routing,
       'Spooled ${packet.messageId} for $rid '
@@ -2744,48 +2826,213 @@ class AirGridMeshService {
     );
 
     // If we already have a direct route right now, retry immediately.
-    final endpointId = _endpointToNodeId.entries
-        .where((e) => e.value == rid)
-        .map((e) => e.key)
-        .firstOrNull;
-    if (endpointId != null) {
-      unawaited(_flushSpool(rid, preferredEndpointId: endpointId));
-    }
-    return true;
+    if (_connectedEndpointsFor(rid).isNotEmpty) unawaited(_flushSpool(rid));
+    return entry;
   }
 
-  /// Removes expired entries from [entries] and reports each user message among
-  /// them as failed. A spooled send was already reported as `sent`; without
-  /// this the message would vanish on TTL expiry while the sender kept seeing a
-  /// successful delivery.
-  void _dropExpired(List<_SpoolEntry> entries, Duration ttl) {
-    final expired = entries
-        .where((e) => e.isExpired(ttl, clock: _spoolClock))
-        .toList();
-    if (expired.isEmpty) return;
-    entries.removeWhere(expired.contains);
-    for (final entry in expired) {
-      final id = entry.statusMessageId;
-      if (id != null) _emitStatus(id, DeliveryStatus.failed);
+  Iterable<_SpoolEntry> get _spoolEntries =>
+      _spool.values.expand((entries) => entries);
+
+  bool _hasRoomFor(_SpoolEntry entry) {
+    final peers = _spoolEntries.where((e) => e.isOutbox == entry.isOutbox);
+    if (!entry.isOutbox) {
+      return peers.length < AirGridConstants.kSpoolMaxEntries;
+    }
+    final bytes = peers.fold(0, (sum, e) => sum + e.byteLength);
+    return peers.length < AirGridConstants.kOutboxMaxEntries &&
+        bytes + entry.byteLength <= AirGridConstants.kOutboxMaxBytes;
+  }
+
+  bool _isSpooled(_SpoolEntry entry) =>
+      _spool[entry.packet.recipientNodeId]?.contains(entry) ?? false;
+
+  /// Takes [entry] out of the spool. [outcome] is reported as the message's
+  /// status; leave it null when the caller reports one itself.
+  void _removeEntry(_SpoolEntry entry, {DeliveryStatus? outcome}) {
+    final rid = entry.packet.recipientNodeId!;
+    final entries = _spool[rid];
+    if (entries == null || !entries.remove(entry)) return;
+    if (entries.isEmpty) _spool.remove(rid);
+    if (entry.isOutbox) {
+      _persist(_outboxStore.remove(entry.packet.messageId));
+    }
+    final id = entry.statusMessageId;
+    if (id == null || outcome == null) return;
+    if (entry.isOutbox) _recordOutcome(id, outcome, rid);
+    _emitStatus(id, outcome);
+  }
+
+  void _recordOutcome(
+    String messageId,
+    DeliveryStatus status,
+    String recipientNodeId,
+  ) {
+    _outboxOutcomes[messageId] = (
+      status: status,
+      recipientNodeId: recipientNodeId,
+    );
+    if (_outboxOutcomes.length > 500) {
+      _outboxOutcomes.remove(_outboxOutcomes.keys.first);
+    }
+  }
+
+  /// Runs an outbox write in the background. A failed write costs only
+  /// surviving a restart; the message is still held in memory.
+  void _persist(Future<void> write) {
+    unawaited(
+      write.catchError((Object e) {
+        AirGridLogger.log(LogCategory.storage, 'Outbox write failed: $e');
+      }),
+    );
+  }
+
+  /// Removes expired entries and reports each user message among them as
+  /// failed, so the sender is never left thinking it is still on its way.
+  void _dropExpired() {
+    final now = _spoolClock();
+    for (final entry in _spoolEntries.toList()) {
+      if (!entry.isExpired(now)) continue;
       AirGridLogger.log(
         LogCategory.routing,
         'Spooled ${entry.packet.messageId} expired undelivered',
       );
+      _removeEntry(entry, outcome: DeliveryStatus.failed);
     }
   }
 
-  /// Whether [packet] can be serialised within
+  /// Applies a delivery or read receipt.
+  ///
+  /// For a message that is or was in the outbox, the receipt must provably come
+  /// from the recipient. Every phone the message passes through sees its id;
+  /// without this check any of them could forge a receipt and make a waiting
+  /// message vanish while it shows as delivered.
+  void _onReceipt(
+    String messageId,
+    DeliveryStatus status, {
+    required String fromNodeId,
+    required bool authenticated,
+  }) {
+    final waiting = _spoolEntries
+        .where((e) => e.statusMessageId == messageId)
+        .firstOrNull;
+    final recipient =
+        waiting?.packet.recipientNodeId ??
+        _outboxOutcomes[messageId]?.recipientNodeId;
+    if (recipient != null && (!authenticated || fromNodeId != recipient)) {
+      AirGridLogger.log(
+        LogCategory.validation,
+        'Receipt for $messageId from $fromNodeId is not from its recipient - '
+        'ignored',
+      );
+      return;
+    }
+    if (waiting != null) {
+      _removeEntry(waiting, outcome: status);
+      return;
+    }
+    if (recipient != null) _recordOutcome(messageId, status, recipient);
+    _emitStatus(messageId, status);
+  }
+
+  // -- Outbox ---------------------------------------------------------------
+
+  /// Loads the messages that were still waiting when the app last closed.
+  /// Runs once; later calls wait for the same load.
+  Future<void> restoreOutbox() => _outboxRestore ??= _restoreOutbox();
+
+  Future<void> _restoreOutbox() async {
+    final List<StoredOutboxEntry> stored;
+    try {
+      stored = await _outboxStore.loadAll();
+    } catch (e) {
+      AirGridLogger.log(LogCategory.storage, 'Outbox load failed: $e');
+      return;
+    }
+    if (_disposed) return;
+
+    for (final saved in stored) {
+      final packet = TransportCodec.decode(saved.packetBytes);
+      final rid = packet?.recipientNodeId;
+      if (_spoolEntries.any((e) => e.packet.messageId == saved.packetId)) {
+        continue; // Queued while the load was running.
+      }
+      // A message from an earlier identity cannot be decrypted by anyone now.
+      if (packet == null ||
+          rid == null ||
+          packet.senderNodeId != _identity.nodeId ||
+          _contactStore.isBlocked(rid)) {
+        _persist(_outboxStore.remove(saved.packetId));
+        continue;
+      }
+      _messageCache.add(packet.messageId);
+      _rememberReceiptAlias(packet.messageId, saved.statusMessageId);
+      _spool
+          .putIfAbsent(rid, () => [])
+          .add(
+            _SpoolEntry(
+              packet,
+              queuedAt: saved.queuedAt,
+              ttl: AirGridConstants.kOutboxTtl,
+              byteLength: saved.packetBytes.length,
+              statusMessageId: saved.statusMessageId,
+              isOutbox: true,
+              recipientKeyBase64: saved.recipientKeyBase64,
+            ),
+          );
+    }
+    for (final entries in _spool.values) {
+      entries.sort((a, b) => a.queuedAt.compareTo(b.queuedAt));
+    }
+    unawaited(_flushAllSpooled());
+  }
+
+  /// Whether [messageId] is waiting in the outbox for its recipient.
+  bool isInOutbox(String messageId) =>
+      _spoolEntries.any((e) => e.isOutbox && e.statusMessageId == messageId);
+
+  /// The status of a message last seen as [DeliveryStatus.queued].
+  ///
+  /// For a UI catching up after a restart or a stopped mesh. A message that is
+  /// neither waiting nor remembered is gone, and so reported as failed.
+  DeliveryStatus outboxStatusOf(String messageId) => isInOutbox(messageId)
+      ? DeliveryStatus.queued
+      : _outboxOutcomes[messageId]?.status ?? DeliveryStatus.failed;
+
+  /// Stops waiting messages from being sent and reports them as failed: those
+  /// for [recipientNodeId], or all of them when it is null.
+  Future<void> cancelOutbox({String? recipientNodeId}) async {
+    // One saved by an earlier run must not come back after this.
+    await restoreOutbox();
+    for (final entry in _spoolEntries.toList()) {
+      if (!entry.isOutbox) continue;
+      if (recipientNodeId != null &&
+          entry.packet.recipientNodeId != recipientNodeId) {
+        continue;
+      }
+      _removeEntry(entry, outcome: DeliveryStatus.failed);
+    }
+  }
+
+  /// Encodes [packet], or returns null when it exceeds
   /// [AirGridConstants.kMaxPacketBytes].
   ///
   /// Fragmentation encodes the whole packet before splitting, so an oversize
   /// packet is undeliverable regardless of the fragment threshold.
-  bool _isEncodable(AirGridPacket packet) {
+  Uint8List? _tryEncode(AirGridPacket packet) {
     try {
-      TransportCodec.encode(packet);
-      return true;
+      return TransportCodec.encode(packet);
     } on ArgumentError {
-      return false;
+      return null;
     }
+  }
+
+  /// Connected endpoints known to be [nodeId] itself.
+  List<String> _connectedEndpointsFor(String nodeId) {
+    final connected = _transport.connectedEndpoints.toSet();
+    return [
+      for (final MapEntry(:key, :value) in _endpointToNodeId.entries)
+        if (value == nodeId && connected.contains(key)) key,
+    ];
   }
 
   /// Delivers all spooled packets for [recipientNodeId] to [endpointId]
@@ -2824,84 +3071,108 @@ class AirGridMeshService {
     String recipientNodeId, {
     String? preferredEndpointId,
   }) async {
-    final ttl = const Duration(seconds: AirGridConstants.kSpoolTtlSeconds);
-    final entries = _spool[recipientNodeId];
-    if (entries == null) return;
     // Expire first, so a message that can never be delivered is reported as
     // failed even while nobody is connected to carry it.
-    _dropExpired(entries, ttl);
-    if (entries.isEmpty) {
-      _spool.remove(recipientNodeId);
-      return;
-    }
+    _dropExpired();
+    // Snapshot: entries may come and go while sends are awaited.
+    final entries = List<_SpoolEntry>.of(_spool[recipientNodeId] ?? const []);
 
-    final connected = _transport.connectedEndpoints.toList();
-    final mappedEndpoints = _endpointToNodeId.entries
-        .where((e) => e.value == recipientNodeId)
-        .map((e) => e.key)
-        .toList();
-    final targets = <String>[];
-
-    if (preferredEndpointId != null &&
-        connected.contains(preferredEndpointId)) {
-      targets.add(preferredEndpointId);
-    }
-    for (final id in mappedEndpoints) {
-      if (connected.contains(id) && !targets.contains(id)) {
-        targets.add(id);
+    var isFirst = true;
+    for (final entry in entries) {
+      final direct = _connectedEndpointsFor(recipientNodeId);
+      if (direct.isEmpty) break;
+      if (preferredEndpointId != null && direct.remove(preferredEndpointId)) {
+        direct.insert(0, preferredEndpointId);
       }
-    }
-    for (final id in connected) {
-      if (!targets.contains(id)) {
-        targets.add(id);
+      if (!isFirst) {
+        await Future<void>.delayed(AirGridConstants.kSpoolFlushGap);
       }
-    }
+      isFirst = false;
+      // A receipt or a cancel may have taken it out during the waits above.
+      if (_disposed) return;
+      if (!_isSpooled(entry)) continue;
 
-    if (targets.isEmpty) {
-      return;
-    }
-
-    // Snapshot: entries may be added to the live list while sends are awaited.
-    final valid = List<_SpoolEntry>.of(entries);
-    final deliveredEntries = <_SpoolEntry>{};
-
-    for (final entry in valid) {
-      var delivered = false;
-      String? deliveredVia;
-
-      for (final endpointId in targets) {
-        try {
-          await _sendPacketFragments(entry.packet, [endpointId]);
-          delivered = true;
-          deliveredVia = endpointId;
-          break;
-        } catch (_) {
-          // Try the next candidate endpoint.
-        }
+      final key = entry.recipientKeyBase64;
+      if (key != null && key != _pinnedKeyFor(recipientNodeId)) {
+        AirGridLogger.log(
+          LogCategory.crypto,
+          'Spooled ${entry.packet.messageId} dropped: the key of '
+          '$recipientNodeId has changed since it was encrypted',
+        );
+        _removeEntry(entry, outcome: DeliveryStatus.failed);
+        continue;
       }
-
-      if (delivered) {
-        deliveredEntries.add(entry);
+      if (!await _sendToFirstReachable(entry.packet, direct)) {
         AirGridLogger.log(
           LogCategory.routing,
-          'Flushed spooled ${entry.packet.messageId} to $recipientNodeId '
-          'via $deliveredVia',
+          'Flush failed for spooled ${entry.packet.messageId} to '
+          '$recipientNodeId; keeping queued',
         );
-      } else {
-        AirGridLogger.log(
-          LogCategory.routing,
-          'Flush failed for spooled ${entry.packet.messageId} to $recipientNodeId; keeping queued',
-        );
+        break; // The link is down, so the rest would fail too.
       }
+      AirGridLogger.log(
+        LogCategory.routing,
+        'Flushed spooled ${entry.packet.messageId} to $recipientNodeId',
+      );
+      _removeEntry(entry, outcome: DeliveryStatus.sent);
     }
 
-    // Remove only what was delivered, from the list as it is now. Replacing the
-    // list with a snapshot-derived one would drop anything spooled during the
-    // awaits above.
-    final current = _spool[recipientNodeId];
-    if (current != null) {
-      current.removeWhere(deliveredEntries.contains);
-      if (current.isEmpty) _spool.remove(recipientNodeId);
+    for (final entry in entries) {
+      if (_disposed) return;
+      if (_isSpooled(entry)) await _offerToNeighbours(entry);
+    }
+  }
+
+  Future<bool> _sendToFirstReachable(
+    AirGridPacket packet,
+    List<String> endpoints,
+  ) async {
+    for (final endpointId in endpoints) {
+      try {
+        await _sendPacketFragments(packet, [endpointId]);
+        return true;
+      } catch (_) {
+        // Try the next endpoint.
+      }
+    }
+    return false;
+  }
+
+  /// Gives a copy of [entry] to each connected neighbour that has not had one,
+  /// in case they can reach the recipient. The entry itself stays spooled.
+  Future<void> _offerToNeighbours(_SpoolEntry entry) async {
+    var packet = entry.packet;
+    if (packet.senderNodeId != _identity.nodeId) {
+      // Someone else's packet: passing it on uses up a hop like any relay.
+      if (packet.hopLimit <= 1) return;
+      packet = packet.copyWith(
+        seenByNodes: [...packet.seenByNodes, _identity.nodeId],
+        hopLimit: packet.hopLimit - 1,
+      );
+    }
+
+    final targets = <String, String>{};
+    for (final endpointId in _transport.connectedEndpoints) {
+      final neighbour = _endpointToNodeId[endpointId] ?? endpointId;
+      if (neighbour == packet.recipientNodeId ||
+          packet.seenByNodes.contains(neighbour) ||
+          entry.offeredTo.contains(neighbour)) {
+        continue;
+      }
+      targets[endpointId] = neighbour;
+    }
+    if (targets.isEmpty) return;
+
+    // Marked before the send, so a flush running meanwhile skips them.
+    entry.offeredTo.addAll(targets.values);
+    try {
+      await _sendPacketFragments(packet, targets.keys.toList());
+      AirGridLogger.log(
+        LogCategory.routing,
+        'Offered spooled ${packet.messageId} to ${targets.length} neighbour(s)',
+      );
+    } catch (_) {
+      entry.offeredTo.removeAll(targets.values);
     }
   }
 
@@ -2912,6 +3183,7 @@ class AirGridMeshService {
 
     _isFlushingSpool = true;
     try {
+      _dropExpired();
       final recipients = _spool.keys.toList();
       for (final recipientNodeId in recipients) {
         await _flushSpool(recipientNodeId);

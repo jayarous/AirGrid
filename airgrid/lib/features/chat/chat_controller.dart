@@ -17,6 +17,7 @@ import 'package:airgrid/data/storage/known_contact_store.dart';
 import 'package:airgrid/data/storage/local_identity_store.dart';
 import 'package:airgrid/data/storage/local_report_store.dart';
 import 'package:airgrid/data/storage/message_repository.dart';
+import 'package:airgrid/data/storage/outbox_store.dart';
 import 'package:airgrid/data/storage/privacy_settings_store.dart';
 import 'package:airgrid/data/storage/public_walkie_settings_store.dart';
 import 'package:airgrid/data/transport/nearby_connections_transport.dart';
@@ -101,6 +102,12 @@ final chatListPreferencesStoreProvider = Provider<ChatListPreferencesStore>(
   (ref) => InMemoryChatListPreferencesStore(),
 );
 
+/// Overridden in `main` with a [FileOutboxStore], so messages waiting for an
+/// out-of-range contact survive a restart.
+final outboxStoreProvider = Provider<OutboxStore>(
+  (ref) => InMemoryOutboxStore(),
+);
+
 final meshServiceProvider = Provider<AirGridMeshService>((ref) {
   final transport = ref.watch(transportServiceProvider);
   final identity = ref.watch(localIdentityStoreProvider);
@@ -113,6 +120,7 @@ final meshServiceProvider = Provider<AirGridMeshService>((ref) {
     crypto,
     contactStore: contactStore,
     privacyStore: privacyStore,
+    outboxStore: ref.watch(outboxStoreProvider),
   );
   ref.onDispose(service.dispose);
   return service;
@@ -182,8 +190,7 @@ class ChatController extends Notifier<ChatState> {
             message,
             markFailedOnTerminal: false,
           );
-          return result == PrivateSendResult.sentEncrypted ||
-              result == PrivateSendResult.sentPlaintext;
+          return result.isAccepted;
         },
         config: () => AutomaticImageRetryConfig(
           ackTimeout: automaticImageAckTimeout,
@@ -199,7 +206,16 @@ class ChatController extends Notifier<ChatState> {
       _walkieSessionController ??= WalkieSessionController(
         readState: () => state,
         writeState: (newState) => state = newState,
-        sendPrivateMessage: sendPrivateMessage,
+        // Walkie invites only make sense right now, so they must never wait in
+        // the outbox and ring hours later.
+        sendPrivateMessage:
+            (peer, content, {bool allowPlaintextFallback = false}) =>
+                sendPrivateMessage(
+                  peer,
+                  content,
+                  allowPlaintextFallback: allowPlaintextFallback,
+                  queueIfUnreachable: false,
+                ),
         isTrustedNode: (nodeId) => state.trustedNodeIds.contains(nodeId),
         isWalkieAlwaysOn: (nodeId) => _contactStore.isWalkieAlwaysOn(nodeId),
       );
@@ -568,6 +584,7 @@ class ChatController extends Notifier<ChatState> {
         // Schedule background prune after loading history to enforce retention.
         _schedulePrune(immediate: true);
       }
+      unawaited(_syncOutboxStatuses());
 
       _peerSub = _mesh.peerStream.listen((peers) async {
         final currentEndpoints = peers.map((p) => p.endpointId).toSet();
@@ -953,7 +970,11 @@ class ChatController extends Notifier<ChatState> {
 
   /// Clear all persisted chats and reset in-memory state synchronously
   /// from the user's perspective (the repository operation is awaited).
+  ///
+  /// Messages still waiting for an out-of-range contact are cancelled too: the
+  /// user has no bubble left to see them by, so they must not go out later.
   Future<void> clearAllChats() async {
+    await _mesh.cancelOutbox();
     await _repo.clearAll();
     _pruneTimer?.cancel();
     _pruneTimer = null;
@@ -1076,6 +1097,7 @@ class ChatController extends Notifier<ChatState> {
     MeshPeer peer,
     String content, {
     bool allowPlaintextFallback = false,
+    bool queueIfUnreachable = true,
   }) async {
     final validation = MessageContentValidator.validateLocal(content);
     if (!validation.isValid) return PrivateSendResult.failed;
@@ -1085,6 +1107,7 @@ class ChatController extends Notifier<ChatState> {
         peer,
         validation.sanitizedValue!,
         allowPlaintextFallback: allowPlaintextFallback,
+        queueIfUnreachable: queueIfUnreachable,
       );
     } catch (_) {
       return PrivateSendResult.failed;
@@ -1347,6 +1370,13 @@ class ChatController extends Notifier<ChatState> {
       settleDelay: imageRetryPeerOnlineSettleDelay,
     )) {
       return PrivateSendResult.peerUnavailable;
+    }
+
+    // The receipt can arrive during the waits above. Resending then would send
+    // a duplicate and turn a delivered photo back into a waiting one.
+    final current = _messageById(message.id)?.deliveryStatus;
+    if (current == DeliveryStatus.delivered || current == DeliveryStatus.read) {
+      return PrivateSendResult.sentEncrypted;
     }
 
     _forceStatusUpdate(message.id, DeliveryStatus.pending);
@@ -1666,6 +1696,7 @@ class ChatController extends Notifier<ChatState> {
   /// locations, unread counts, and selected conversation).
   Future<void> blockUser(String nodeId) async {
     await ref.read(knownContactStoreProvider).block(nodeId);
+    await _mesh.cancelOutbox(recipientNodeId: nodeId);
     final peers = state.peers.where((p) => p.nodeId != nodeId).toList();
     final peerLocations = Map<String, PeerLocation>.from(state.peerLocations)
       ..remove(nodeId);
@@ -1963,6 +1994,26 @@ class ChatController extends Notifier<ChatState> {
       ..[idx] = updated;
     state = state.copyWith(messages: newMessages);
     unawaited(_repo.updateStatus(messageId, newStatus));
+  }
+
+  /// Brings bubbles back in line with the outbox when the mesh starts.
+  ///
+  /// Status events go unheard while the mesh is stopped or the app is closed,
+  /// so a bubble can still say "waiting" for a message that has since expired.
+  Future<void> _syncOutboxStatuses() async {
+    await _mesh.restoreOutbox();
+    if (_isDisposed) return;
+    for (final message in state.messages) {
+      switch (message.deliveryStatus) {
+        case DeliveryStatus.queued:
+          final status = _mesh.outboxStatusOf(message.id);
+          _applyStatusUpdate(message.id, status);
+        case DeliveryStatus.pending when _mesh.isInOutbox(message.id):
+          _applyStatusUpdate(message.id, DeliveryStatus.queued);
+        default:
+          break;
+      }
+    }
   }
 
   void _handleAutomaticImageRetryStatus(

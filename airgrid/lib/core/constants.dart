@@ -28,11 +28,29 @@ class AirGridConstants {
   /// sending.
   static const int kFragmentThreshold = 4096;
 
-  /// Time-to-live for store-and-forward spooled packets (seconds).
+  /// How long packets relayed for other people, receipts and live walkie
+  /// traffic are held for an unreachable recipient (seconds).
+  ///
+  /// Short on purpose. A relay cannot tell a chat message from a walkie invite,
+  /// and an invite or clip that turns up minutes later is worse than none.
   static const int kSpoolTtlSeconds = 15;
 
-  /// Maximum total number of entries across all recipients in the forward spool.
+  /// Maximum number of those short-lived entries, across all recipients.
   static const int kSpoolMaxEntries = 20;
+
+  /// How long this user's own private messages wait for their recipient.
+  static const Duration kOutboxTtl = Duration(hours: 24);
+
+  /// Maximum number of this user's own messages waiting at once.
+  static const int kOutboxMaxEntries = 100;
+
+  /// Maximum total encoded size of this user's own waiting messages.
+  static const int kOutboxMaxBytes = 32 * 1024 * 1024;
+
+  /// Gap between waiting messages when a recipient comes back in range. Keeps
+  /// a full outbox under the receiver's [kInboundPacketRatePerSec] limit, which
+  /// would otherwise silently drop part of it.
+  static const Duration kSpoolFlushGap = Duration(milliseconds: 120);
 
   /// Maximum number of concurrent in-flight fragment reassembly buckets.
   static const int kMaxReassemblyBuckets = 50;

@@ -111,6 +111,20 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     });
   }
 
+  /// Snackbar text for a private send. Says plainly when the message has not
+  /// left this phone yet.
+  static String _sendResultText(
+    PrivateSendResult result,
+    String peerName, {
+    required String sent,
+    required String failed,
+  }) {
+    if (result == PrivateSendResult.queued) {
+      return 'Will send when $peerName is in range';
+    }
+    return result.isAccepted ? sent : failed;
+  }
+
   Future<void> _send() async {
     final text = _inputController.text.trim();
     if (text.isEmpty) return;
@@ -152,12 +166,16 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
           );
           return;
         }
-        final ok =
-            result == PrivateSendResult.sentEncrypted ||
-            result == PrivateSendResult.sentPlaintext;
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text(ok ? 'Sent' : 'Failed to send message'),
+            content: Text(
+              _sendResultText(
+                result,
+                conv.peerName,
+                sent: 'Sent',
+                failed: 'Failed to send message',
+              ),
+            ),
             duration: const Duration(seconds: 2),
             behavior: SnackBarBehavior.floating,
           ),
@@ -195,10 +213,16 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
           );
           return;
         }
-        final ok = result == PrivateSendResult.sentEncrypted;
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text(ok ? 'Sent (encrypted)' : 'Failed to send message'),
+            content: Text(
+              _sendResultText(
+                result,
+                conv.peerName,
+                sent: 'Sent (encrypted)',
+                failed: 'Failed to send message',
+              ),
+            ),
             duration: const Duration(seconds: 2),
             behavior: SnackBarBehavior.floating,
           ),
@@ -627,12 +651,16 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     }
 
     if (!mounted) return;
-    final ok =
-        result == PrivateSendResult.sentEncrypted ||
-        result == PrivateSendResult.sentPlaintext;
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
-        content: Text(ok ? 'File sent' : 'Failed to send file'),
+        content: Text(
+          _sendResultText(
+            result,
+            conv.peerName,
+            sent: 'File sent',
+            failed: 'Failed to send file',
+          ),
+        ),
         duration: const Duration(seconds: 2),
         behavior: SnackBarBehavior.floating,
       ),
@@ -686,12 +714,16 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     }
 
     if (!mounted) return;
-    final ok =
-        result == PrivateSendResult.sentEncrypted ||
-        result == PrivateSendResult.sentPlaintext;
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
-        content: Text(ok ? 'Photo sent' : 'Failed to send photo'),
+        content: Text(
+          _sendResultText(
+            result,
+            conv.peerName,
+            sent: 'Photo sent',
+            failed: 'Failed to send photo',
+          ),
+        ),
         duration: const Duration(seconds: 2),
         behavior: SnackBarBehavior.floating,
       ),
@@ -1108,12 +1140,16 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     }
 
     if (!mounted) return;
-    final ok =
-        result == PrivateSendResult.sentEncrypted ||
-        result == PrivateSendResult.sentPlaintext;
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
-        content: Text(ok ? 'Voice note sent' : 'Failed to send voice note'),
+        content: Text(
+          _sendResultText(
+            result,
+            conv.peerName,
+            sent: 'Voice note sent',
+            failed: 'Failed to send voice note',
+          ),
+        ),
         duration: const Duration(seconds: 2),
         behavior: SnackBarBehavior.floating,
       ),

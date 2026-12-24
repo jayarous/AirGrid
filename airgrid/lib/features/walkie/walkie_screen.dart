@@ -1220,10 +1220,7 @@ class _WalkieScreenState extends ConsumerState<WalkieScreen>
         allowPlaintextFallback: true,
       );
 
-      final sent =
-          result == PrivateSendResult.sentEncrypted ||
-          result == PrivateSendResult.sentPlaintext;
-      if (!sent) {
+      if (!result.isAccepted) {
         throw _WalkieSendException(
           result == PrivateSendResult.needsPlaintextConfirmation
               ? 'Encryption key not ready yet'

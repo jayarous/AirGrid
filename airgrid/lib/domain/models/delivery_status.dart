@@ -6,6 +6,10 @@ enum DeliveryStatus {
   /// Message created locally; transport send not yet confirmed.
   pending,
 
+  /// The recipient is out of range. The message is held on this device and
+  /// goes out when they are reachable, or fails when its time runs out.
+  queued,
+
   /// Payload was handed to the transport API successfully.
   sent,
 
@@ -23,18 +27,25 @@ enum DeliveryStatus {
 /// status advancement.
 ///
 /// Rules:
-/// - [DeliveryStatus.read] and [DeliveryStatus.failed] are terminal states.
-/// - [DeliveryStatus.failed] may only come from [DeliveryStatus.pending].
-/// - Otherwise the status must advance strictly: pending → sent → delivered → read.
+/// - [DeliveryStatus.read] is terminal.
+/// - [DeliveryStatus.failed] may only come from [DeliveryStatus.pending] or
+///   [DeliveryStatus.queued].
+/// - A receipt outranks [DeliveryStatus.failed]: a message we gave up on can
+///   still arrive through another phone, and the receipt proves that it did.
+/// - Otherwise the status must advance strictly:
+///   pending → queued → sent → delivered → read.
 bool canAdvanceStatus(DeliveryStatus current, DeliveryStatus next) {
-  if (current == DeliveryStatus.read || current == DeliveryStatus.failed) {
-    return false;
+  if (current == DeliveryStatus.read) return false;
+  if (current == DeliveryStatus.failed) {
+    return next == DeliveryStatus.delivered || next == DeliveryStatus.read;
   }
   if (next == DeliveryStatus.failed) {
-    return current == DeliveryStatus.pending;
+    return current == DeliveryStatus.pending ||
+        current == DeliveryStatus.queued;
   }
   const order = [
     DeliveryStatus.pending,
+    DeliveryStatus.queued,
     DeliveryStatus.sent,
     DeliveryStatus.delivered,
     DeliveryStatus.read,

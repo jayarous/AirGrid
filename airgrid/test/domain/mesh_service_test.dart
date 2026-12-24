@@ -1470,7 +1470,7 @@ void main() {
         final before = kTransport.sentPayloads.length;
 
         final result = await kMesh.sendPrivateMessageToContact(bob, 'Hey Bob!');
-        expect(result, PrivateSendResult.sentEncrypted);
+        expect(result, PrivateSendResult.queued);
 
         final sent = kTransport.sentPayloads.skip(before).toList();
         expect(sent, isNotEmpty);
@@ -1556,8 +1556,8 @@ void main() {
         );
         expect(
           result,
-          PrivateSendResult.sentEncrypted,
-          reason: 'spooled still reports sentEncrypted',
+          PrivateSendResult.queued,
+          reason: 'a held message must not be reported as sent',
         );
         expect(
           kTransport.sentPayloads.length,

@@ -1,6 +1,7 @@
 import 'package:airgrid/core/crypto_service.dart';
 import 'package:airgrid/data/storage/known_contact_store.dart';
 import 'package:airgrid/data/storage/local_identity_store.dart';
+import 'package:airgrid/data/storage/outbox_store.dart';
 import 'package:airgrid/data/storage/privacy_settings_store.dart';
 import 'package:airgrid/domain/services/mesh_service.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
@@ -71,6 +72,8 @@ class FakeMeshHarness {
   Future<FakeMeshNode> addNode(
     CryptoTestIdentity identity, {
     DateTime Function()? spoolClock,
+    OutboxStore? outboxStore,
+    FakeTransport? transport,
   }) async {
     SharedPreferences.setMockInitialValues({
       'airgrid_node_id': identity.nodeId,
@@ -89,15 +92,16 @@ class FakeMeshHarness {
     );
 
     final contactStore = InMemoryKnownContactStore();
-    final transport = FakeTransport();
+    final nodeTransport = transport ?? FakeTransport();
     final service = AirGridMeshService(
-      transport,
+      nodeTransport,
       localStore,
       crypto,
       jitterOverrideMs: 0,
       spoolClock: spoolClock,
       contactStore: contactStore,
       privacyStore: InMemoryPrivacySettingsStore(),
+      outboxStore: outboxStore,
     );
 
     // Allow stream subscriptions to wire up before tests interact.
@@ -106,7 +110,7 @@ class FakeMeshHarness {
     final node = FakeMeshNode(
       nodeId: identity.nodeId,
       displayName: identity.displayName,
-      transport: transport,
+      transport: nodeTransport,
       crypto: crypto,
       service: service,
       store: contactStore,

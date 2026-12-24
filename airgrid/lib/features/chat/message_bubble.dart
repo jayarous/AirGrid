@@ -210,7 +210,20 @@ class MessageBubble extends ConsumerWidget {
                   ),
                 if (message.isLocal &&
                     message.conversationType == 'private' &&
+                    message.deliveryStatus == DeliveryStatus.queued)
+                  _statusNote(
+                    'Waiting for ${message.peerName ?? 'contact'} '
+                    'to be in range',
+                    textColor.withAlpha(180),
+                  )
+                else if (message.isLocal &&
+                    message.conversationType == 'private' &&
+                    message.deliveryStatus == DeliveryStatus.failed)
+                  _statusNote('Not delivered', cs.error),
+                if (message.isLocal &&
+                    message.conversationType == 'private' &&
                     message.messageKind == 'image' &&
+                    message.deliveryStatus != DeliveryStatus.queued &&
                     message.deliveryStatus != DeliveryStatus.delivered &&
                     message.deliveryStatus != DeliveryStatus.read)
                   Padding(
@@ -374,12 +387,20 @@ class MessageBubble extends ConsumerWidget {
     );
   }
 
+  /// A line under the message for the states an icon alone does not explain.
+  Widget _statusNote(String text, Color color) => Padding(
+    padding: const EdgeInsets.only(top: 4),
+    child: Text(text, style: TextStyle(fontSize: 11, color: color)),
+  );
+
   Widget _statusIcon(BuildContext context, DeliveryStatus status) {
     final cs = Theme.of(context).colorScheme;
     final dimColor = cs.onPrimaryContainer.withAlpha(140);
     switch (status) {
       case DeliveryStatus.pending:
         return Icon(Icons.access_time_rounded, size: 12, color: dimColor);
+      case DeliveryStatus.queued:
+        return Icon(Icons.schedule_send_rounded, size: 12, color: dimColor);
       case DeliveryStatus.sent:
         return Icon(Icons.done_rounded, size: 12, color: dimColor);
       case DeliveryStatus.delivered:

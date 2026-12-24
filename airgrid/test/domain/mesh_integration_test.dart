@@ -76,7 +76,7 @@ void main() {
         contactC,
         'secret',
       );
-      expect(result, PrivateSendResult.sentEncrypted);
+      expect(result, PrivateSendResult.queued);
 
       await harness.settle();
 
@@ -114,7 +114,7 @@ void main() {
         contactC,
         'hello',
       );
-      expect(result, PrivateSendResult.sentEncrypted);
+      expect(result, PrivateSendResult.queued);
       await harness.settle();
 
       // A should have received a 'delivered' status update.
@@ -160,7 +160,7 @@ void main() {
           contactD,
           'crowd',
         );
-        expect(result, PrivateSendResult.sentEncrypted);
+        expect(result, PrivateSendResult.queued);
         await harness.settle();
 
         // Despite arriving via two paths, D should emit exactly one message.
@@ -823,7 +823,7 @@ void main() {
           contactC,
           'spooled',
         );
-        expect(result, PrivateSendResult.sentEncrypted);
+        expect(result, PrivateSendResult.queued);
         // No peers → nothing sent yet.
         expect(nodeA.transport.sentPayloads, isEmpty);
 
@@ -867,7 +867,7 @@ void main() {
           contactC,
           'spooled-relay',
         );
-        expect(spoolResult, PrivateSendResult.sentEncrypted);
+        expect(spoolResult, PrivateSendResult.queued);
         // Confirmed: nothing was sent to the wire (A had no peers → spooled).
         expect(nodeA.transport.sentPayloads, isEmpty);
 
@@ -905,7 +905,7 @@ void main() {
       final identC = await CryptoTestIdentity.generate('Carol');
 
       // Inject a mutable clock: start in the past so entries appear expired.
-      final spoolAge = Duration(seconds: AirGridConstants.kSpoolTtlSeconds + 1);
+      final spoolAge = AirGridConstants.kOutboxTtl + const Duration(minutes: 1);
       var fakeNow = DateTime.now().subtract(spoolAge);
       DateTime clock() => fakeNow;
 
@@ -926,7 +926,7 @@ void main() {
         contactC,
         'will-expire',
       );
-      expect(result, PrivateSendResult.sentEncrypted);
+      expect(result, PrivateSendResult.queued);
 
       // Advance clock to the present.
       fakeNow = DateTime.now();
@@ -946,12 +946,14 @@ void main() {
 
     // ── Test 22 ─────────────────────────────────────────────────────────────
     test(
-      'spool capacity: entries dropped once full; at most kSpoolMaxEntries delivered',
+      'spool capacity: entries dropped once full; at most kOutboxMaxEntries held',
       () async {
         final identA = await CryptoTestIdentity.generate('Alice');
         final identC = await CryptoTestIdentity.generate('Carol');
 
-        final nodeA = await harness.addNode(identA);
+        // Step the clock between sends so the outbound rate limit never bites.
+        var now = DateTime.now();
+        final nodeA = await harness.addNode(identA, spoolClock: () => now);
         nodeA.crypto.cacheKey(identC.nodeId, identC.publicKeyBase64);
 
         final contactC = KnownContact(
@@ -962,24 +964,23 @@ void main() {
         );
         await nodeA.store.upsert(contactC);
 
-        // Spool kSpoolMaxEntries + 1 messages; the last one should be dropped.
-        for (int i = 0; i < AirGridConstants.kSpoolMaxEntries + 1; i++) {
-          await nodeA.service.sendPrivateMessageToContact(contactC, 'msg-$i');
-          await Future<void>.delayed(Duration.zero);
+        final results = <PrivateSendResult>[];
+        for (int i = 0; i < AirGridConstants.kOutboxMaxEntries + 1; i++) {
+          now = now.add(const Duration(seconds: 1));
+          results.add(
+            await nodeA.service.sendPrivateMessageToContact(contactC, 'msg-$i'),
+          );
         }
 
-        final nodeC = await harness.addNode(identC);
-        final receivedByC = <dynamic>[];
-        final subC = nodeC.service.messageStream.listen(receivedByC.add);
-
-        await harness.connect(identA.nodeId, identC.nodeId);
-
         expect(
-          receivedByC.length,
-          lessThanOrEqualTo(AirGridConstants.kSpoolMaxEntries),
+          results.take(AirGridConstants.kOutboxMaxEntries),
+          everyElement(PrivateSendResult.queued),
         );
-
-        await subC.cancel();
+        expect(
+          results.last,
+          PrivateSendResult.failed,
+          reason: 'a full outbox must say so, not claim the message is waiting',
+        );
       },
     );
   });
@@ -1074,7 +1075,7 @@ void main() {
           contactC,
           'relay-me',
         );
-        expect(result, PrivateSendResult.sentEncrypted);
+        expect(result, PrivateSendResult.queued);
 
         // A broadcasts to all connected peers (B), since no direct endpoint for C.
         final sentToB = packetsSentTo(
@@ -1117,7 +1118,7 @@ void main() {
         contactC,
         'spooled',
       );
-      expect(result, PrivateSendResult.sentEncrypted);
+      expect(result, PrivateSendResult.queued);
       // Nothing sent to the wire.
       expect(nodeA.transport.sentPayloads, isEmpty);
 

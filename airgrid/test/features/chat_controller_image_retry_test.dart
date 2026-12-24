@@ -319,6 +319,9 @@ void main() {
   test(
     'delivery receipt cancels automatic image retry before resend fires',
     () async {
+      // Long enough for the receipt to be decrypted first on a busy machine.
+      const ackTimeout = Duration(seconds: 2);
+      ChatController.automaticImageAckTimeout = ackTimeout;
       final identity = await _identity();
       final receiptCrypto = await _makeReceiptCrypto(identity, remoteNodeId);
       final transport = FakeTransport()..connectPeer('ep-1');
@@ -368,7 +371,8 @@ void main() {
 
       await Future<void>.delayed(const Duration(milliseconds: 5));
       transport.receiveBytes('ep-1', TransportCodec.encode(receipt));
-      await Future<void>.delayed(const Duration(milliseconds: 50));
+      // Outlast the timeout, so a retry that was not cancelled would show.
+      await Future<void>.delayed(ackTimeout + const Duration(seconds: 1));
 
       expect(
         container.read(chatControllerProvider).messages.single.deliveryStatus,

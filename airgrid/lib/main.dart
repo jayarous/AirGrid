@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:airgrid/app/airgrid_app.dart';
 import 'package:airgrid/core/crypto_service.dart';
@@ -10,6 +11,7 @@ import 'package:airgrid/data/storage/entitlement_store.dart';
 import 'package:airgrid/data/storage/known_contact_store.dart';
 import 'package:airgrid/data/storage/local_identity_store.dart';
 import 'package:airgrid/data/storage/local_report_store.dart';
+import 'package:airgrid/data/storage/outbox_store.dart';
 import 'package:airgrid/data/storage/privacy_settings_store.dart';
 import 'package:airgrid/data/storage/public_walkie_settings_store.dart';
 import 'package:airgrid/data/storage/rider_mode_settings_store.dart';
@@ -25,6 +27,8 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 void main() async {
@@ -72,6 +76,12 @@ void main() async {
       overrides: [
         localIdentityStoreProvider.overrideWithValue(identityStore),
         messageRepositoryProvider.overrideWithValue(messageRepo),
+        outboxStoreProvider.overrideWithValue(
+          FileOutboxStore(() async {
+            final support = await getApplicationSupportDirectory();
+            return Directory(p.join(support.path, 'outbox'));
+          }),
+        ),
         cryptoServiceProvider.overrideWithValue(cryptoService),
         knownContactStoreProvider.overrideWithValue(contactStore),
         localReportStoreProvider.overrideWithValue(reportStore),

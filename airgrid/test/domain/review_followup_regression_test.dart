@@ -184,9 +184,9 @@ void main() {
 
       await nodeA.service.sendPrivateMessageToContact(contactC, 'will expire');
       await Future<void>.delayed(Duration.zero);
-      expect(statuses.map((s) => s.status), contains(DeliveryStatus.sent));
+      expect(statuses.map((s) => s.status), contains(DeliveryStatus.queued));
       final expiringId = statuses
-          .firstWhere((s) => s.status == DeliveryStatus.sent)
+          .firstWhere((s) => s.status == DeliveryStatus.queued)
           .messageId;
       expect(
         statuses.any((s) => s.status == DeliveryStatus.failed),
@@ -195,7 +195,7 @@ void main() {
       );
 
       // Past the TTL, the next spool operation expires it.
-      now = now.add(const Duration(minutes: 1));
+      now = now.add(const Duration(hours: 25));
       await nodeA.service.sendPrivateMessageToContact(contactD, 'later');
       await Future<void>.delayed(Duration.zero);
 
