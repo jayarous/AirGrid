@@ -11,6 +11,7 @@ import 'package:airgrid/core/mesh_permissions.dart';
 import 'package:airgrid/core/play_services_bridge.dart';
 import 'package:airgrid/domain/models/entitlement.dart';
 import 'package:airgrid/domain/models/privacy_mode.dart';
+import 'package:airgrid/domain/services/update_service.dart';
 import 'package:airgrid/features/chat/chat_controller.dart';
 import 'package:airgrid/features/entitlement/entitlement_providers.dart';
 import 'package:airgrid/features/nearby/nearby_preferences.dart';
@@ -18,6 +19,7 @@ import 'package:airgrid/features/paywall/paywall_controller.dart';
 import 'package:airgrid/features/paywall/paywall_screen.dart';
 import 'package:airgrid/features/paywall/plus_gate.dart';
 import 'package:airgrid/features/settings/profile_avatar_catalog.dart';
+import 'package:airgrid/features/updates/update_providers.dart';
 import 'package:airgrid/features/walkie/public_walkie_status_icon.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -27,6 +29,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 class SettingsScreen extends ConsumerStatefulWidget {
   final bool focusPermissions;
@@ -44,6 +47,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen>
   bool _requestingPermissions = false;
   bool _restoringPurchases = false;
   bool _exportingHistory = false;
+  bool _checkingForUpdate = false;
   double _smoothingAlpha = nearbyDefaultSmoothingAlpha;
   SharedPreferences? _prefs;
   late Future<MeshPermissionsSnapshot> _permissionsFuture;
@@ -360,6 +364,43 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen>
         duration: const Duration(seconds: 3),
         behavior: SnackBarBehavior.floating,
       ),
+    );
+  }
+
+  Future<void> _checkForUpdate() async {
+    setState(() => _checkingForUpdate = true);
+    final result = await ref.read(updateServiceProvider).checkNow();
+    if (!mounted) return;
+    setState(() => _checkingForUpdate = false);
+
+    final message = switch (result) {
+      UpdateCheckResult.upToDate => 'AirGrid is up to date.',
+      UpdateCheckResult.downloading => 'The update is downloading.',
+      UpdateCheckResult.storeOnly => 'An update is available on Google Play.',
+      UpdateCheckResult.unavailable =>
+        "Couldn't check for updates. Connect to the internet and try again.",
+      // Google Play's prompt, or the row itself, already says it.
+      UpdateCheckResult.offered || UpdateCheckResult.ready => null,
+    };
+    if (message == null) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(message),
+        behavior: SnackBarBehavior.floating,
+        action: result == UpdateCheckResult.upToDate
+            ? null
+            : SnackBarAction(label: 'Open Play', onPressed: _openPlayListing),
+      ),
+    );
+  }
+
+  Future<void> _openPlayListing() async {
+    final info = await _packageInfoFuture;
+    await launchUrl(
+      Uri.https('play.google.com', '/store/apps/details', {
+        'id': info.packageName,
+      }),
+      mode: LaunchMode.externalApplication,
     );
   }
 
@@ -770,6 +811,30 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen>
           _SettingsSection(
             title: 'Data & Diagnostics',
             children: [
+              ValueListenableBuilder<bool>(
+                valueListenable: ref.read(updateServiceProvider).updateReady,
+                builder: (context, ready, _) => _SettingsRow(
+                  icon: Icons.system_update_outlined,
+                  title: ready ? 'Update ready' : 'Check for updates',
+                  subtitle: ready
+                      ? 'Restart AirGrid to finish updating'
+                      : _checkingForUpdate
+                      ? 'Asking Google Play'
+                      : 'See if Google Play has a newer version',
+                  trailing: _checkingForUpdate
+                      ? const SizedBox(
+                          width: 20,
+                          height: 20,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.chevron_right),
+                  onTap: ready
+                      ? ref.read(updateServiceProvider).installDownloadedUpdate
+                      : _checkingForUpdate
+                      ? null
+                      : _checkForUpdate,
+                ),
+              ),
               _SettingsRow(
                 icon: Icons.delete_forever,
                 iconColor: cs.error,
@@ -852,7 +917,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen>
                       ),
                       const SizedBox(height: 4),
                       Text(
-                        'Latest update: version 1.0.17 holds private messages for up to 24 hours when a contact is out of range, shows when one was not delivered, and keeps your messages out of phone backups.',
+                        'Latest update: version 1.0.18 holds private messages for up to 24 hours when a contact is out of range, shows when one was not delivered, and lets you check for updates here.',
                         textAlign: TextAlign.center,
                         style: Theme.of(
                           context,

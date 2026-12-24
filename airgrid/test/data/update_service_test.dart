@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:airgrid/data/updates/play_update_service.dart';
 import 'package:airgrid/domain/services/update_service.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -12,9 +14,14 @@ class _FakeApi implements PlayUpdateApi {
   int flexibleCalls = 0;
   int immediateCalls = 0;
   int completeCalls = 0;
+  int checkCalls = 0;
+
+  /// Holds a flexible update open, as Play does while it downloads.
+  Completer<bool>? download;
 
   @override
   Future<UpdateAvailability> check() async {
+    checkCalls++;
     if (checkError != null) throw checkError!;
     return info;
   }
@@ -22,7 +29,7 @@ class _FakeApi implements PlayUpdateApi {
   @override
   Future<bool> startFlexible() async {
     flexibleCalls++;
-    return flexibleAccepted;
+    return download?.future ?? flexibleAccepted;
   }
 
   @override
@@ -230,6 +237,104 @@ void main() {
       final service = build(api);
       await expectLater(service.checkForUpdate(), completes);
       expect(service.updateReady.value, isFalse);
+    });
+
+    group('checkIfDue', () {
+      test('waits for the launch check, then for the interval', () async {
+        final api = _FakeApi(UpdateAvailability.none);
+        final service = build(api);
+        await service.checkIfDue();
+        expect(api.checkCalls, 0, reason: 'a cold start also reports a resume');
+
+        await service.checkForUpdate();
+        now = now.add(const Duration(hours: 11));
+        await service.checkIfDue();
+        expect(api.checkCalls, 1);
+
+        now = now.add(const Duration(hours: 2));
+        await service.checkIfDue();
+        expect(api.checkCalls, 2);
+      });
+
+      test('tries again sooner after being offline', () async {
+        final api = _FakeApi(_available)..checkError = Exception('offline');
+        final service = build(api);
+        await service.checkForUpdate();
+
+        api.checkError = null;
+        await service.checkIfDue();
+        expect(api.checkCalls, 1);
+        now = now.add(const Duration(minutes: 61));
+        await service.checkIfDue();
+        expect(api.flexibleCalls, 1);
+      });
+
+      test('a clock set back does not stop the checks', () async {
+        final api = _FakeApi(UpdateAvailability.none);
+        final service = build(api);
+        await service.checkForUpdate();
+        now = now.subtract(const Duration(days: 30));
+        await service.checkIfDue();
+        expect(api.checkCalls, 2);
+      });
+    });
+
+    group('checkNow', () {
+      Future<UpdateCheckResult> checkNow(UpdateAvailability info) =>
+          build(_FakeApi(info)).checkNow();
+
+      test('reports each state Play can be in', () async {
+        expect(
+          await checkNow(UpdateAvailability.none),
+          UpdateCheckResult.upToDate,
+        );
+        expect(
+          await checkNow(const UpdateAvailability(isAvailable: true)),
+          UpdateCheckResult.storeOnly,
+        );
+        expect(
+          await checkNow(
+            const UpdateAvailability(isAvailable: false, isDownloading: true),
+          ),
+          UpdateCheckResult.downloading,
+        );
+        expect(
+          await checkNow(
+            const UpdateAvailability(
+              isAvailable: false,
+              alreadyDownloaded: true,
+            ),
+          ),
+          UpdateCheckResult.ready,
+        );
+      });
+
+      test('says so when Play cannot be asked', () async {
+        final api = _FakeApi(_available)..checkError = Exception('offline');
+        expect(await build(api).checkNow(), UpdateCheckResult.unavailable);
+      });
+
+      test('offers an update the user recently declined', () async {
+        final api = _FakeApi(_available)..flexibleAccepted = false;
+        final service = build(api);
+        await service.checkForUpdate();
+        expect(await service.checkNow(), UpdateCheckResult.offered);
+        expect(api.flexibleCalls, 2);
+      });
+
+      test('does not wait for the download, but notices it finish', () async {
+        final api = _FakeApi(_available)..download = Completer<bool>();
+        final service = build(api);
+        expect(await service.checkNow(), UpdateCheckResult.offered);
+        expect(service.updateReady.value, isFalse);
+
+        // A download that never reports back must not block a later check.
+        expect(await service.checkNow(), UpdateCheckResult.offered);
+
+        api.download!.complete(true);
+        await Future<void>.delayed(Duration.zero);
+        expect(service.updateReady.value, isTrue);
+      });
     });
 
     test('installDownloadedUpdate asks Play to complete the update', () async {

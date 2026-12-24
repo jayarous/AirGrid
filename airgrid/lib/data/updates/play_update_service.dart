@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:airgrid/core/logger.dart';
 import 'package:airgrid/domain/services/update_service.dart';
 import 'package:flutter/foundation.dart';
@@ -36,6 +38,12 @@ class InAppUpdatePlayApi implements PlayUpdateApi {
       stalenessDays: info.clientVersionStalenessDays,
       priority: info.updatePriority,
       alreadyDownloaded: info.installStatus == iau.InstallStatus.downloaded,
+      isDownloading: switch (info.installStatus) {
+        iau.InstallStatus.pending ||
+        iau.InstallStatus.downloading ||
+        iau.InstallStatus.installing => true,
+        _ => false,
+      },
     );
   }
 
@@ -58,8 +66,9 @@ class InAppUpdatePlayApi implements PlayUpdateApi {
 /// **The only file allowed to import `in_app_update`.** Deliberately a thin
 /// shell: the rules live in [UpdatePolicy].
 ///
-/// AirGrid has no server, so this cannot push a notification to a closed app.
-/// It asks Play, on launch, whether a newer version is live and offers it then.
+/// It asks Play whether a newer version is live on launch, when the app returns
+/// to the screen, and when the user asks. While the app is closed, the native
+/// `UpdateCheckJobService` does the asking and posts a notification instead.
 /// Offline, or for a build not installed from Play, the check simply fails and
 /// is ignored.
 class PlayUpdateService implements UpdateService {
@@ -73,41 +82,94 @@ class PlayUpdateService implements UpdateService {
 
   static const _declinedAtKey = 'airgrid_update_declined_at';
 
+  /// How long [checkIfDue] waits after asking Play, and after failing to.
+  static const checkInterval = Duration(hours: 12);
+  static const retryInterval = Duration(hours: 1);
+
   final PlayUpdateApi _api;
   final SharedPreferences? _prefs;
   final DateTime Function() _clock;
   final ValueNotifier<bool> _ready = ValueNotifier<bool>(false);
-  bool _checking = false;
+
+  /// The question to Play in progress, shared by overlapping callers.
+  Future<UpdateAvailability?>? _query;
+  DateTime? _nextCheckAt;
 
   @override
   ValueListenable<bool> get updateReady => _ready;
 
   @override
   Future<void> checkForUpdate() async {
-    if (_checking) return;
-    _checking = true;
+    if (_query != null) return;
+    final info = await _askPlay();
+    if (info == null || info.isDownloading || info.alreadyDownloaded) return;
+
+    final action = UpdatePolicy.decide(info);
+    if (action == UpdateAction.flexible &&
+        UpdatePolicy.isInDeclineCooldown(
+          lastDeclinedAt: _lastDeclinedAt(),
+          now: _clock(),
+        )) {
+      return;
+    }
+    await _offer(action);
+  }
+
+  @override
+  Future<void> checkIfDue() async {
+    final next = _nextCheckAt;
+    // The launch check comes first. A cold start can also report itself as a
+    // resume, and answering both would prompt twice.
+    if (next == null) return;
+    final wait = next.difference(_clock());
+    // A wait longer than the interval means the clock was set back.
+    if (!wait.isNegative && wait <= checkInterval) return;
+    await checkForUpdate();
+  }
+
+  @override
+  Future<UpdateCheckResult> checkNow() async {
+    final info = await _askPlay();
+    if (info == null) return UpdateCheckResult.unavailable;
+    if (info.alreadyDownloaded) return UpdateCheckResult.ready;
+    if (info.isDownloading) return UpdateCheckResult.downloading;
+    if (!info.isAvailable) return UpdateCheckResult.upToDate;
+
+    final action = UpdatePolicy.decide(info);
+    if (action == UpdateAction.none) return UpdateCheckResult.storeOnly;
+    // Not awaited: a flexible offer only completes once it has downloaded.
+    unawaited(_offer(action));
+    return UpdateCheckResult.offered;
+  }
+
+  /// Asks Play what is available. Null when it cannot say.
+  Future<UpdateAvailability?> _askPlay() =>
+      _query ??= _runQuery().whenComplete(() => _query = null);
+
+  Future<UpdateAvailability?> _runQuery() async {
+    _nextCheckAt = _clock().add(checkInterval);
     try {
       final info = await _api.check();
+      // Possibly downloaded on an earlier run and never restarted into.
+      if (info.alreadyDownloaded) _ready.value = true;
+      return info;
+    } catch (error) {
+      // Not installed from Play, offline, or Play too old.
+      AirGridLogger.log(LogCategory.update, 'Update check skipped: $error');
+      _nextCheckAt = _clock().add(retryInterval);
+      return null;
+    }
+  }
 
-      if (info.alreadyDownloaded) {
-        // Downloaded on an earlier run and never restarted into.
-        _ready.value = true;
-        return;
-      }
-
-      switch (UpdatePolicy.decide(info)) {
+  Future<void> _offer(UpdateAction action) async {
+    try {
+      switch (action) {
         case UpdateAction.none:
           return;
         case UpdateAction.immediate:
           AirGridLogger.log(LogCategory.update, 'Starting immediate update');
           await _api.performImmediate();
         case UpdateAction.flexible:
-          if (UpdatePolicy.isInDeclineCooldown(
-            lastDeclinedAt: _lastDeclinedAt(),
-            now: _clock(),
-          )) {
-            return;
-          }
           AirGridLogger.log(LogCategory.update, 'Offering flexible update');
           if (await _api.startFlexible()) {
             _ready.value = true;
@@ -116,11 +178,7 @@ class PlayUpdateService implements UpdateService {
           }
       }
     } catch (error) {
-      // Not installed from Play, offline, Play too old, or the user backed out.
-      // None of these should ever reach the user.
-      AirGridLogger.log(LogCategory.update, 'Update check skipped: $error');
-    } finally {
-      _checking = false;
+      AirGridLogger.log(LogCategory.update, 'Update not installed: $error');
     }
   }
 

@@ -56,7 +56,7 @@ functionality:
 - Location permission because Nearby Connections may require it on Android
   versions and because AirGrid supports optional location sharing.
 - Notification permission so the app can show an ongoing notification while a
-  mesh session is active.
+  mesh session is active, and tell you when a new version is out.
 
 ## Deleting Data
 

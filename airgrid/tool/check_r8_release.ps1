@@ -83,7 +83,8 @@ $mustSurvive = @(
     "com.android.billingclient.api.BillingClientImpl",
     "com.tekartik.sqflite.SqflitePlugin",
     "com.airgrid.airgrid.MainActivity",
-    "com.airgrid.airgrid.NearbyForegroundService"
+    "com.airgrid.airgrid.NearbyForegroundService",
+    "com.airgrid.airgrid.UpdateCheckJobService"
 )
 foreach ($class in $mustSurvive) {
     if ($keptSet.ContainsKey($class)) { Pass $class } else { Fail "$class is not in $mapping (stripped or renamed away)" }

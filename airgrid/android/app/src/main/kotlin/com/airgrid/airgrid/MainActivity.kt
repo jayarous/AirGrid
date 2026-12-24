@@ -68,6 +68,10 @@ class MainActivity : FlutterActivity() {
     override fun onStart() {
         super.onStart()
         activityVisible = true
+        // Any update notification has done its job once the app is open: Dart
+        // offers the update itself, and an installed one is out of date.
+        UpdateCheckJobService.cancelNotification(this)
+        UpdateCheckJobService.schedule(this)
     }
 
     override fun onStop() {

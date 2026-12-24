@@ -7,6 +7,7 @@ import 'package:airgrid/data/storage/local_identity_store.dart';
 import 'package:airgrid/domain/models/mesh_peer.dart';
 import 'package:airgrid/features/chat/chat_controller.dart';
 import 'package:airgrid/features/chat/conversation_target.dart';
+import 'package:airgrid/features/rider/rider_mode_controller.dart';
 import 'package:airgrid/features/updates/update_providers.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -32,6 +33,7 @@ class _AirGridAppState extends ConsumerState<AirGridApp> {
       GlobalKey<ScaffoldMessengerState>();
   late final ValueListenable<bool> _updateReady;
   bool _updatePromptShown = false;
+  late final AppLifecycleListener _lifecycle;
 
   @override
   void initState() {
@@ -43,6 +45,7 @@ class _AirGridAppState extends ConsumerState<AirGridApp> {
     WidgetsBinding.instance.addPostFrameCallback(
       (_) => _onUpdateReadyChanged(),
     );
+    _lifecycle = AppLifecycleListener(onResume: _checkForUpdateOnResume);
     final foreground = ref.read(foregroundServiceProvider);
     _notificationTapSub = foreground.privateMessageNotificationTaps.listen(
       _openPrivateMessageNotification,
@@ -55,9 +58,22 @@ class _AirGridAppState extends ConsumerState<AirGridApp> {
 
   @override
   void dispose() {
+    _lifecycle.dispose();
     _updateReady.removeListener(_onUpdateReadyChanged);
     unawaited(_notificationTapSub?.cancel());
     super.dispose();
+  }
+
+  /// Play's prompt covers the screen, so it must not land on a live session.
+  void _checkForUpdateOnResume() {
+    if (!mounted) return;
+    final walkie = ref.read(chatControllerProvider).walkie;
+    if (walkie.sessionActivePeerNodeId != null) return;
+    if (ref.exists(riderModeControllerProvider)) {
+      final ride = ref.read(riderModeControllerProvider);
+      if (ride.isActive || ride.isStarting) return;
+    }
+    unawaited(ref.read(updateServiceProvider).checkIfDue());
   }
 
   /// A flexible update has finished downloading. Installing restarts the app,

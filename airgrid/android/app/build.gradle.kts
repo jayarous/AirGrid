@@ -59,6 +59,8 @@ android {
 
 dependencies {
     implementation("com.google.android.gms:play-services-base:18.5.0")
+    // Used by UpdateCheckJobService. Same version as the in_app_update plugin.
+    implementation("com.google.android.play:app-update:2.1.0")
 }
 
 flutter {

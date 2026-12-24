@@ -61,6 +61,10 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
 
+    <!-- Lets the daily update check survive a phone restart. Nothing else in
+         the app runs at boot. -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+
     <application
         android:label="AirGrid"
         android:name="${applicationName}"
@@ -92,6 +96,12 @@
         <service
             android:name=".NearbyForegroundService"
             android:foregroundServiceType="connectedDevice|microphone|mediaPlayback"
+            android:exported="false" />
+
+        <!-- Asks Google Play once a day whether a newer version is out. -->
+        <service
+            android:name=".UpdateCheckJobService"
+            android:permission="android.permission.BIND_JOB_SERVICE"
             android:exported="false" />
 
         <!-- Don't delete the meta-data below.

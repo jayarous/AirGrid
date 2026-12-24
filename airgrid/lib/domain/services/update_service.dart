@@ -13,6 +13,7 @@ class UpdateAvailability {
     this.stalenessDays,
     this.priority = 0,
     this.alreadyDownloaded = false,
+    this.isDownloading = false,
   });
 
   /// No newer version, or the store could not say.
@@ -35,6 +36,30 @@ class UpdateAvailability {
 
   /// A flexible update was already downloaded and only awaits a restart.
   final bool alreadyDownloaded;
+
+  /// The store is downloading or installing an update right now.
+  final bool isDownloading;
+}
+
+/// What came of the user asking for updates.
+enum UpdateCheckResult {
+  /// This is the newest version the store has for this device.
+  upToDate,
+
+  /// The store is now showing its own update prompt.
+  offered,
+
+  /// An update is already on its way.
+  downloading,
+
+  /// An update is downloaded and only needs a restart.
+  ready,
+
+  /// An update exists but has to be installed from the store's own page.
+  storeOnly,
+
+  /// The store could not be asked: offline, or not installed from Play.
+  unavailable,
 }
 
 /// How hard to push an available update.
@@ -99,6 +124,16 @@ abstract class UpdateService {
   /// update". Safe to call more than once; overlapping calls are ignored.
   Future<void> checkForUpdate();
 
+  /// As [checkForUpdate], but does nothing when the store was asked recently.
+  /// For the app coming back to the screen: with the mesh keeping it alive, a
+  /// fresh start can be weeks apart.
+  Future<void> checkIfDue();
+
+  /// Checks because the user asked, so a recent "not now" does not count.
+  /// Never throws. Returns once the outcome is known, without waiting for a
+  /// download to finish.
+  Future<UpdateCheckResult> checkNow();
+
   /// Installs the downloaded update, restarting the app.
   Future<void> installDownloadedUpdate();
 }
@@ -115,6 +150,12 @@ class NoUpdateService implements UpdateService {
 
   @override
   Future<void> checkForUpdate() async {}
+
+  @override
+  Future<void> checkIfDue() async {}
+
+  @override
+  Future<UpdateCheckResult> checkNow() async => UpdateCheckResult.unavailable;
 
   @override
   Future<void> installDownloadedUpdate() async {}
